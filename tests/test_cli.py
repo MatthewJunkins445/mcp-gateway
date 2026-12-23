@@ -1,8 +1,8 @@
+import tempfile
+import unittest
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
-import tempfile
-import unittest
 from unittest.mock import patch
 
 from mcp_gateway.cli import main
@@ -18,8 +18,16 @@ class ApprovalErrorTests(unittest.TestCase):
 
     def approve(self):
         errors = StringIO()
-        argv = ["mcp-gateway", "--state", str(self.state), "approve",
-                "--tool", "demo/add", "--digest", "wrong-digest"]
+        argv = [
+            "mcp-gateway",
+            "--state",
+            str(self.state),
+            "approve",
+            "--tool",
+            "demo/add",
+            "--digest",
+            "wrong-digest",
+        ]
         with patch("sys.argv", argv), redirect_stderr(errors):
             status = main()
         self.assertEqual(status, 1)
@@ -27,7 +35,9 @@ class ApprovalErrorTests(unittest.TestCase):
         return errors.getvalue()
 
     def test_digest_mismatch_explains_recovery_without_exposing_candidate(self):
-        write_json(self.candidate_path, {"version": 1, "tools": {}, "private": "DO_NOT_EXPOSE"})
+        write_json(
+            self.candidate_path, {"version": 1, "tools": {}, "private": "DO_NOT_EXPOSE"}
+        )
         before = self.candidate_path.read_bytes()
         error = self.approve()
         self.assertIn("Candidate changed; review its diff again", error)
@@ -39,7 +49,9 @@ class ApprovalErrorTests(unittest.TestCase):
 
     def test_unexpected_errors_still_use_generic_message(self):
         write_json(self.candidate_path, {"version": 1, "tools": {}})
-        with patch("mcp_gateway.cli.read_json", side_effect=RuntimeError("DO_NOT_EXPOSE")):
+        with patch(
+            "mcp_gateway.cli.read_json", side_effect=RuntimeError("DO_NOT_EXPOSE")
+        ):
             error = self.approve()
         self.assertIn("Check configuration, state integrity", error)
         self.assertNotIn("DO_NOT_EXPOSE", error)
