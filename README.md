@@ -97,12 +97,18 @@ Redaction is limited. It can miss encoded, fragmented, unfamiliar, or contextual
 
 ## Run checks
 
+See [AGENTS.md](AGENTS.md) for the full agent verification loop. From a locked environment:
+
 ```powershell
-uv run python -m unittest discover -s tests -v
-uv run python -m evaluation.run --output evaluation/results.json
+uv sync --locked
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked pyright
+uv run --locked python -m unittest discover -s tests -v
+uv run --locked python -m evaluation.run
 ```
 
-The fixtures use fake credentials and reserved example domains. No malware runs and no LLM account is required. See the [evaluation explanation](docs/evaluation.md) before citing any percentages.
+`evaluation.run` writes `evaluation/results.json` only when `--output` is passed. The fixtures use fake credentials and reserved example domains. No malware runs and no LLM account is required. See the [evaluation explanation](docs/evaluation.md) before citing any percentages.
 
 ## License
 

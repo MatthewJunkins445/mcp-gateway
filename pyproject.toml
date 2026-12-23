@@ -16,3 +16,23 @@ mcp-gateway = "mcp_gateway.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mcp_gateway*"]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+target-version = "py311"
+src = ["mcp_gateway", "tests", "evaluation", "examples"]
+
+[tool.ruff.lint]
+# Ruff 0.16+ default rules. Fail-closed `except Exception` handlers are
+# intentional security boundaries and use targeted BLE001 noqa comments.
+
+[tool.pyright]
+pythonVersion = "3.11"
+include = ["mcp_gateway", "tests", "evaluation", "examples"]
+venvPath = "."
+venv = ".venv"
