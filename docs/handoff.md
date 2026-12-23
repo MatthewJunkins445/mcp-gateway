@@ -23,13 +23,19 @@ Runtime candidate/pin/audit state used by tests is temporary. The example config
 
 The suite exercises pins, policy, nested redaction, catalog pagination, schema changes, error sanitization, audit corruption and checkpoints, exclusive state, and a real stdio connection. The transport test runs discovery, diff, rejected stale-digest approval, successful approval, tool listing, arithmetic, redaction, changed-definition blocking, deny enforcement, revocation, and audit verification against a harmless local fixture server.
 
-Validation on Windows: 30 tests passed under the existing Python 3.14.4 environment and the locked Python 3.13.13 virtual environment. A final audit crash-recovery review added an unterminated-record regression test, bringing the final suite to 31 tests. The package command entry point works, all local documentation links resolve, and the 15 evaluation cases match their policy expectations. Reproduce locally:
+Validation on Windows: 30 tests passed under the existing Python 3.14.4 environment and the locked Python 3.13.13 virtual environment. A final audit crash-recovery review added an unterminated-record regression test, bringing the final suite to 31 tests. The package command entry point works, all local documentation links resolve, and the 15 evaluation cases match their policy expectations.
+
+Validation on Linux: the Ubuntu GitHub Actions baseline from PR 1 passed all 34 tests using locked Python 3.13.13 and uv 0.11.14.
+
+Reproduce locally:
 
 ```powershell
 uv sync --locked
 uv run python -m unittest discover -s tests -v
 uv run python -m evaluation.run --output evaluation/results.json
 ```
+
+`uv sync --locked` installs exactly the dependencies recorded in `uv.lock` and fails instead of updating the lock file if it is out of date. `uv run python -m unittest discover -s tests -v` then runs the full test suite verbosely inside that locked environment.
 
 ## Next steps
 
@@ -41,4 +47,4 @@ Approval troubleshooting update: the CLI now prints fixed, gateway-generated rej
 4. Add externally retained audit checkpoints or a retention-locked sink if historical tampering resistance is required.
 5. Add remote transport, identity-aware authorization, quotas, and OS isolation only if the project scope expands to shared services or adversarial executable code.
 
-This is a tested local first version, not a production security certification. Linux/macOS behavior, real desktop-client compatibility, load behavior, independent penetration testing, semantic poisoning classification, and comprehensive DLP remain unverified or unimplemented.
+This is a tested local first version, not a production security certification. The Linux test suite passed on Ubuntu CI, but macOS behavior, real desktop-client compatibility, load behavior, independent penetration testing, semantic poisoning classification, and comprehensive DLP remain unverified or unimplemented.
