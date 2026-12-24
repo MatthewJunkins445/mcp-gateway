@@ -1,7 +1,10 @@
+import base64
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 from mcp_gateway.security import (
     GuardError,
@@ -111,6 +114,230 @@ class SecurityTests(unittest.TestCase):
     def test_sensitive_dictionary_key_blocks(self):
         with self.assertRaises(GuardError):
             redact({"person@example.com": 1})
+
+    def assert_secret_redacted(self, text, secret, literals=()):
+        cleaned = redact_text(text, literals)
+        self.assertNotIn(secret, cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+        return cleaned
+
+    def test_prefixed_and_json_secret_assignments_are_redacted(self):
+        cases = [
+            ("DB_PASSWORD=fake-db-password-value", "fake-db-password-value"),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrFake/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "wJalrFake/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            (
+                "GITHUB_TOKEN=not-a-github-format-secret-value",
+                "not-a-github-format-secret-value",
+            ),
+            (
+                "OPENAI_API_KEY=openai-fake-key-value-12345",
+                "openai-fake-key-value-12345",
+            ),
+            ("root_passwd=s3cr3tRootPass", "s3cr3tRootPass"),
+            (
+                '{"access_token": "ya29.a0fakeTokenValue"}',
+                "ya29.a0fakeTokenValue",
+            ),
+            (
+                '{"client_secret": "cs_fakeClientSecretValue"}',
+                "cs_fakeClientSecretValue",
+            ),
+            ("private_key=raw-private-key-material", "raw-private-key-material"),
+            (
+                '{"private_key": "raw-private-key-material"}',
+                "raw-private-key-material",
+            ),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
+    def test_authorization_scheme_credentials_are_redacted(self):
+        cases = [
+            (
+                "Authorization: Basic ZzpjcmVkZW50aWFsLWZha2U=",
+                "ZzpjcmVkZW50aWFsLWZha2U=",
+            ),
+            (
+                "Authorization: Token tok_live_fake_value_123",
+                "tok_live_fake_value_123",
+            ),
+            (
+                "Authorization: ApiKey apk_fake_value_456",
+                "apk_fake_value_456",
+            ),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                cleaned = self.assert_secret_redacted(text, secret)
+                self.assertNotRegex(cleaned, r"\[REDACTED\]\s+\S+")
+
+    def test_escaped_quotes_in_secret_values_are_redacted(self):
+        cases = [
+            (
+                '{"password": "abc\\"still_secret_part"}',
+                "still_secret_part",
+            ),
+            (
+                "{'password': 'abc\\'still_secret_part'}",
+                "still_secret_part",
+            ),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
+    def test_url_embedded_credentials_are_redacted(self):
+        cases = [
+            ("scheme://appuser:fake-pass@host/path", "fake-pass"),
+            ("redis://:s3cretPass@10.0.0.5:6379/0", "s3cretPass"),
+            ("https://hooksuser:hookpass@10.0.0.9/hooks", "hookpass"),
+            (
+                "mongodb+srv://dbuser:Pass!@cluster0.internal/app",
+                "Pass!",
+            ),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
+    def test_additional_token_and_key_formats_are_redacted(self):
+        jwt = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            "fakeSignaturePartForTests"
+        )
+        cases = [
+            jwt,
+            "ASIA" + "X" * 16,
+            "sk_live_" + "a" * 24,
+            "rk_live_" + "b" * 24,
+            "whsec_" + "c" * 24,
+            "xoxb-" + "1" * 24,
+            "xoxp-" + "2" * 24,
+            "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+            "AIza" + "D" * 35,
+            "glpat-" + "e" * 20,
+            "pypi-" + "f" * 32,
+            "npm_" + "g" * 36,
+            "hf_" + "h" * 34,
+            "SG." + "i" * 22 + "." + "j" * 43,
+            (
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+                "FAKEPGPPRIVATEKEYMATERIAL\n"
+                "-----END PGP PRIVATE KEY BLOCK-----"
+            ),
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIFakeKeyMaterialWithoutFooter",
+        ]
+        for value in cases:
+            with self.subTest(value=value):
+                self.assertEqual(redact_text(value), "[REDACTED]")
+
+    def test_cookie_headers_and_expanded_secret_keys_are_redacted(self):
+        cookie_cases = [
+            ("Cookie: session=abc123secret; theme=dark", "abc123secret"),
+            (
+                "Set-Cookie: session=abc123secret; Path=/; HttpOnly",
+                "abc123secret",
+            ),
+        ]
+        for text, secret in cookie_cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
+        structured = {
+            "cookie": "cookie-fake-value",
+            "set-cookie": "set-cookie-fake-value",
+            "session_id": "session-fake-value",
+            "credential": "credential-fake-value",
+            "passphrase": "passphrase-fake-value",
+            "dsn": "dsn-fake-value",
+            "jwt": "jwt-fake-value",
+            "count": 3,
+        }
+        clean = redact(structured)
+        self.assertEqual(
+            clean,
+            {
+                "cookie": "[REDACTED]",
+                "set-cookie": "[REDACTED]",
+                "session_id": "[REDACTED]",
+                "credential": "[REDACTED]",
+                "passphrase": "[REDACTED]",
+                "dsn": "[REDACTED]",
+                "jwt": "[REDACTED]",
+                "count": 3,
+            },
+        )
+
+    def test_encoded_secret_env_literals_are_redacted(self):
+        secrets = [
+            'fake secret/"value"',
+            ">>>???",
+            "pässwörd-literal",
+        ]
+        for secret in secrets:
+            json_escaped = json.dumps(secret, ensure_ascii=True)[1:-1]
+            url_quoted = quote(secret, safe="")
+            url_plus = quote_plus(secret, safe="")
+            raw = secret.encode("utf-8")
+            standard = base64.b64encode(raw).decode("ascii")
+            urlsafe = base64.urlsafe_b64encode(raw).decode("ascii")
+            variants = {
+                secret,
+                json_escaped,
+                url_quoted,
+                url_plus,
+                quote(secret),
+                quote_plus(secret),
+                standard,
+                standard.rstrip("="),
+                urlsafe,
+                urlsafe.rstrip("="),
+            }
+            if secret == 'fake secret/"value"':
+                self.assertNotEqual(url_quoted, url_plus)
+                self.assertTrue(standard.endswith("="))
+            if secret == ">>>???":
+                self.assertNotEqual(standard, urlsafe)
+            for form in variants:
+                with self.subTest(secret=secret, form=form):
+                    self.assert_secret_redacted(
+                        f"leaked {form} trailer", form, [secret]
+                    )
+
+    def test_non_secret_text_urls_and_keys_are_preserved(self):
+        preserved = [
+            "The service is healthy and ready.",
+            "https://example.com/hooks",
+            "https://10.0.0.9/status",
+            "redis://10.0.0.5:6379/0",
+            "See the authorization policy in the operator guide.",
+            "cookie preferences are stored locally",
+        ]
+        for text in preserved:
+            with self.subTest(text=text):
+                self.assertEqual(redact_text(text), text)
+
+        payload = {
+            "name": "demo",
+            "count": 3,
+            "hostname": "example.internal",
+            "url": "https://example.com/hooks",
+            "message": "hello world",
+            "status": "ok",
+        }
+        self.assertEqual(redact(payload), payload)
+        self.assertEqual(
+            redact({"path": "/tmp/demo", "items": [1, 2]}),
+            {
+                "path": "/tmp/demo",
+                "items": [1, 2],
+            },
+        )
 
     def test_external_schema_refs_block(self):
         for ref in ("https://example.com/schema", "file:///etc/passwd"):

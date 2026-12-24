@@ -1,9 +1,11 @@
 """Deterministic pins, bounded schema validation, and response redaction."""
 
+import base64
 import hashlib
 import json
 import re
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from jsonschema import Draft202012Validator
 
@@ -41,27 +43,98 @@ def validate_schema(schema):
 
 
 SECRET_KEY = re.compile(
-    r"(?:password|passwd|secret|token|api[_-]?key|authorization|private[_-]?key)",
+    r"(?:password|passwd|passphrase|secret|token|api[_-]?key|authorization|"
+    r"private[_-]?key|set-cookie|cookie|session[_-]?id|credential|dsn|jwt)",
     re.IGNORECASE,
 )
+_SECRET_NAME = (
+    r"(?:[A-Za-z0-9]+[_-])*"
+    r"(?:password|passwd|passphrase|secret|token|api[_-]?key|authorization|"
+    r"private[_-]?key|set-cookie|cookie|session[_-]?id|credential|dsn|jwt)"
+    r"(?:[_-][A-Za-z0-9]+)*"
+)
+_DQ_VALUE = r'"(?:\\.|[^"\\\r\n])*"'
+_SQ_VALUE = r"'(?:\\.|[^'\\\r\n])*'"
+_QUOTED_VALUE = rf"(?:{_DQ_VALUE}|{_SQ_VALUE})"
 PATTERNS = [
     re.compile(
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----",
+        r"-----BEGIN PGP PRIVATE KEY BLOCK-----.*?"
+        r"-----END PGP PRIVATE KEY BLOCK-----",
         re.DOTALL,
     ),
     re.compile(
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"
+        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?"
+        r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----",
+        re.DOTALL,
     ),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE),
     re.compile(
-        r"""(?i)\b(?:password|passwd|secret|token|api[_-]?key|authorization)\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)"""
+        r"-----BEGIN (?:PGP PRIVATE KEY BLOCK|(?:[A-Z0-9]+ )*PRIVATE KEY)-----.*",
+        re.DOTALL,
     ),
+    re.compile(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+        r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16})\b"
+    ),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bwhsec_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bxox[bp]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bpypi-[A-Za-z0-9._-]{16,}\b"),
+    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"),
+    re.compile(
+        r"(?i)\bauthorization\b[\"']?\s*[:=]\s*"
+        rf"(?:{_QUOTED_VALUE}|"
+        r"(?:basic|token|apikey|bearer|digest)\s+[^\s,;]+|"
+        r"[^\s,;}]+)"
+    ),
+    re.compile(
+        r"(?i)\b(?:set-cookie|cookie)\b[\"']?\s*[:=]\s*"
+        rf"(?:{_QUOTED_VALUE}|[^\r\n]+)"
+    ),
+    re.compile(
+        rf"(?i)(?<![A-Za-z0-9])[\"']?{_SECRET_NAME}[\"']?\s*[:=]\s*"
+        rf"(?:{_QUOTED_VALUE}|[^\s,;}}]+)"
+    ),
+    re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#:@]*:[^\s/?#@]*@[^\s]+"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE),
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
 ]
 
 
+def _literal_variants(secret: str) -> set[str]:
+    variants = {secret}
+    variants.add(json.dumps(secret, ensure_ascii=True)[1:-1])
+    variants.add(json.dumps(secret, ensure_ascii=False)[1:-1])
+    for encoder in (quote, quote_plus):
+        variants.add(encoder(secret))
+        variants.add(encoder(secret, safe=""))
+    raw = secret.encode("utf-8")
+    for encoded in (
+        base64.b64encode(raw).decode("ascii"),
+        base64.urlsafe_b64encode(raw).decode("ascii"),
+    ):
+        variants.add(encoded)
+        variants.add(encoded.rstrip("="))
+    variants.discard("")
+    return variants
+
+
 def redact_text(text, literals=()) -> str:
-    for secret in sorted(literals, key=len, reverse=True):
+    variants: list[str] = []
+    seen: set[str] = set()
+    for secret in literals:
+        if not isinstance(secret, str) or not secret:
+            continue
+        for variant in _literal_variants(secret):
+            if variant not in seen:
+                seen.add(variant)
+                variants.append(variant)
+    for secret in sorted(variants, key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
     for pattern in PATTERNS:
         text = pattern.sub("[REDACTED]", text)
