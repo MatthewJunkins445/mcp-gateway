@@ -131,7 +131,7 @@ TOKEN_PATTERNS = [
 VALUE_PATTERNS = [
     re.compile(
         r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://"
-        r"[^\s/?#:@]*:[^\s/?#@]*@[^\s\"',;<>\]})]+"
+        r"[^\s/?#:@]*:[^\s/?#@]*@(?:[^\s\"',;<>\]})\\]|\\(?!\\{0,16}\"))+"
     ),
     re.compile(
         r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}"
@@ -157,6 +157,12 @@ _ESCAPED_ASSIGNMENT = re.compile(
 )
 _PEM_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 _PEM_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_BEGIN = re.compile(
+    r"-----BEGIN (?:(?:[A-Z0-9]+ )*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"
+)
+_KEY_END = re.compile(
+    r"-----END (?:(?:[A-Z0-9]+ )*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"
+)
 _EMAIL_LOCAL = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-"
 )
@@ -224,7 +230,8 @@ def _literal_strings(secret: Any) -> list[str]:
     return [text] if text else []
 
 
-def _literal_variants(secret: str) -> set[str]:
+@functools.lru_cache(maxsize=256)
+def _literal_variants(secret: str) -> frozenset[str]:
     variants = {secret}
     variants.add(json.dumps(secret, ensure_ascii=True)[1:-1])
     variants.add(json.dumps(secret, ensure_ascii=False)[1:-1])
@@ -239,7 +246,7 @@ def _literal_variants(secret: str) -> set[str]:
         variants.add(encoded)
         variants.add(encoded.rstrip("="))
     variants.discard("")
-    return variants
+    return frozenset(variants)
 
 
 def _apply_literals(text: str, literals=()) -> str:
@@ -377,22 +384,25 @@ def _redact_main_emails(text: str) -> str:
         right = at + 1
         while right < n and text[right] in _EMAIL_DOMAIN:
             right += 1
+        # Back up to the last dot whose letters end at a word boundary, as main does.
+        end = right
         dot = text.rfind(".", at + 1, right)
-        valid = (
-            left < at
-            and dot > at + 1
-            and right - dot - 1 >= 2
-            and text[dot + 1 : right].isalpha()
-            and (left == 0 or not (text[left - 1].isalnum() or text[left - 1] == "_"))
-            and (right == n or not (text[right].isalnum() or text[right] == "_"))
-        )
-        if not valid:
+        while dot > at + 1:
+            end = dot + 1
+            while end < right and text[end].isalpha():
+                end += 1
+            if end - dot > 2 and (
+                end == n or not (text[end].isalnum() or text[end] == "_")
+            ):
+                break
+            dot = text.rfind(".", at + 1, dot)
+        if left == at or dot <= at + 1:
             parts.append(text[pos : at + 1])
             pos = at + 1
             continue
         parts.append(text[pos:left])
         parts.append("[REDACTED]")
-        pos = right
+        pos = end
     return "".join(parts)
 
 
@@ -870,6 +880,49 @@ def _apply_new_rules(text: str) -> str:
     return text
 
 
+def _keep_json_valid(before: str, after: str) -> str:
+    """Redact string by string where a whole-text pass ate JSON structure."""
+    if after == before or not _json_safe_document(before) or _json_safe_document(after):
+        return after
+    keys, values = _scan_json_key_and_value_spans(before)
+    value_set = set(values)
+    parts: list[str] = []
+    pos = 0
+    open_pem = False
+    for start, end in sorted(keys + values):
+        inner = before[start + 1 : end - 1]
+        is_value = (start, end) in value_set
+        parts.append(before[pos : start + 1])
+        parts.append("[REDACTED]" if open_pem and is_value else _apply_new_rules(inner))
+        parts.append('"')
+        pos = end
+        if is_value and _KEY_END.search(inner):
+            open_pem = False
+        if is_value and _KEY_BEGIN.search(inner):
+            open_pem = True
+    parts.append(before[pos:])
+    rebuilt = "".join(parts)
+    return rebuilt if _json_safe_document(rebuilt) else after
+
+
+def _redact_assignments_in_json_strings(text: str) -> str:
+    """Catch NAME=value inside a JSON string, such as docker inspect's Env list."""
+    if not _json_safe_document(text):
+        return text
+    _keys, values = _scan_json_key_and_value_spans(text)
+    parts: list[str] = []
+    pos = 0
+    for start, end in sorted(values):
+        inner = text[start + 1 : end - 1]
+        if ("=" in inner or ":" in inner) and key_contains_secret_word(inner):
+            parts.append(text[pos : start + 1])
+            parts.append(_apply_new_assignments(inner))
+            pos = end - 1
+    parts.append(text[pos:])
+    redacted = "".join(parts)
+    return redacted if _json_safe_document(redacted) else text
+
+
 def _redact_pem_list(items: list[Any]) -> list[Any]:
     redacted = list(items)
     begin = None
@@ -921,7 +974,8 @@ def redact_text(text, literals=(), depth=0) -> str:
     text = _apply_main_pass(text)
     text = _apply_main_assignments(text)
     text = _redact_json_spans(text, depth)
-    text = _apply_new_rules(text)
+    text = _keep_json_valid(text, _apply_new_rules(text))
+    text = _redact_assignments_in_json_strings(text)
     if text == original:
         return original
     return text
