@@ -14,6 +14,8 @@ Local MCP gateway that exposes only operator-approved, pinned tools. Read [docs/
 | `evaluation/` | Inert policy fixtures (`cases.json`) and `python -m evaluation.run` |
 | `docs/` | Design/security boundaries, evaluation method, and handoff notes |
 | `examples/` | Harmless demo server and sample gateway config |
+| `.cursor/skills/verify-gateway/` | Agent skill for the 8-step operator and client workflow |
+| `scripts/verify_gateway.py` | End-to-end demo verification against `examples/server.py` |
 
 ## Required local verification
 
@@ -27,6 +29,7 @@ uv run --locked pyright
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m evaluation.run
 uv run --locked python scripts/check_invariants.py
+uv run --locked python scripts/verify_gateway.py
 git diff --exit-code
 test -z "$(git status --porcelain)"
 ```
