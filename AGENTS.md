@@ -26,6 +26,7 @@ uv run --locked ruff format --check .
 uv run --locked pyright
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m evaluation.run
+uv run --locked python scripts/check_invariants.py
 git diff --exit-code
 test -z "$(git status --porcelain)"
 ```
@@ -50,3 +51,56 @@ Do not weaken these boundaries:
 - Unexpected errors fail closed with generic client messages. Commands run as an executable plus argument list, never through a shell. Executable paths and working directories must be absolute. Server aliases cannot contain `__`.
 - Prompts, resources, sampling, elicitation, and upstream initialization instructions are not proxied.
 - This gateway is a change-control boundary, not a semantic prompt-injection detector, malware sandbox, or comprehensive DLP system. Do not document or implement it as one.
+
+## Invariant tests
+
+`scripts/check_invariants.py` copies the repository, disables one safeguard at a time, and fails if the unittest suite still passes. The 18 required mutation targets are listed first. Additional `AGENTS.md` boundaries follow, including gaps where removal is not currently caught.
+
+| Invariant | Safeguard | Test file | Test method(s) |
+| --- | --- | --- | --- |
+| deny list | Deny overrides allow | `tests/test_security.py`, `tests/test_gateway.py`, `tests/test_stdio.py` | `SecurityTests.test_deny_overrides_allow`, `GatewayTests.test_direct_unknown_and_denied_calls`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| server change | Pin includes command, args, and cwd | `tests/test_security.py` | `SecurityTests.test_server_change_blocks` |
+| unpinned tool | No automatic first-use approval | `tests/test_security.py`, `tests/test_stdio.py` | `SecurityTests.test_no_automatic_first_use`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| external refs | External `$ref` / `$dynamicRef` / `$recursiveRef` fail closed | `tests/test_security.py` | `SecurityTests.test_external_schema_refs_block` |
+| call-time check | Calls refresh the catalog and re-check the pin | `tests/test_gateway.py`, `tests/test_stdio.py` | `GatewayTests.test_mutation_between_list_and_call`, `GatewayTests.test_direct_unknown_and_denied_calls`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| argument validation | Arguments must match the pinned input schema | `tests/test_gateway.py` | `GatewayTests.test_invalid_arguments_do_not_leak` |
+| text redaction | Text responses redact secrets, tokens, and emails | `tests/test_security.py`, `tests/test_gateway.py`, `tests/test_stdio.py` | `SecurityTests.test_secret_patterns_and_literals`, `SecurityTests.test_redaction_nested_values_and_preserved_numbers`, `GatewayTests.test_list_and_redacted_call`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| structured redaction | Structured JSON is redacted recursively | `tests/test_security.py`, `tests/test_gateway.py` | `SecurityTests.test_redaction_nested_values_and_preserved_numbers`, `GatewayTests.test_metadata_removed_and_structured_secrets_redacted` |
+| definition size limit | Serialized definitions capped at 256 KB | `tests/test_gateway.py` | `GatewayTests.test_oversized_tool_definition_rejected` |
+| payload size limit | Arguments and results capped at 1 MB | `tests/test_gateway.py` | `GatewayTests.test_oversized_arguments_blocked_without_forwarding`, `GatewayTests.test_oversized_upstream_response_blocked` |
+| tool count limit | Catalogs capped at 1,000 tools | `tests/test_gateway.py` | `GatewayTests.test_catalog_rejects_too_many_tools` |
+| pagination limit | Catalog pagination capped at 1,000 transitions | `tests/test_gateway.py` | `GatewayTests.test_catalog_rejects_excessive_pagination` |
+| call timeout | Tool execution is bounded by `TIMEOUT` | `tests/test_gateway.py` | `GatewayTests.test_slow_upstream_call_times_out` |
+| absolute command | Server `command` must be an absolute path | `tests/test_gateway.py` | `ConfigTests.test_relative_command_and_cwd_rejected` |
+| missing `secret_env` | Missing or empty `secret_env` values fail startup | `tests/test_gateway.py` | `ConfigTests.test_missing_or_empty_secret_env_rejected` |
+| stale approval | Approval digest must match the reviewed candidate | `tests/test_cli.py`, `tests/test_stdio.py` | `ApprovalErrorTests.test_digest_mismatch_explains_recovery_without_exposing_candidate`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| audit failure latch | Audit write failure stops further successful forwarding | `tests/test_gateway.py`, `tests/test_security.py` | `GatewayTests.test_audit_failure_prevents_upstream_execution`, `StateTests.test_failed_audit_remains_unavailable` |
+| audit hash | Audit verification checks each record hash | `tests/test_security.py` | `StateTests.test_audit_edit_detected` |
+
+None of these 18 currently lack a catching test. Pagination-limit removal is caught because the suite no longer terminates: `catalog()` keeps following unique cursors until the mutation runner times out.
+
+### Additional invariants
+
+| Invariant | Test file | Test method(s) |
+| --- | --- | --- |
+| default deny / explicit allow | `tests/test_security.py` | `SecurityTests.test_default_deny` |
+| complete definition pin | `tests/test_security.py`, `tests/test_gateway.py`, `tests/test_stdio.py` | `SecurityTests.test_all_metadata_changes_block`, `GatewayTests.test_mutation_between_list_and_call`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| boolean/number canonical hashes | `tests/test_security.py` | `SecurityTests.test_boolean_number_change_is_not_equal` |
+| duplicate JSON keys | `tests/test_security.py` | `StateTests.test_duplicate_keys_and_nan_rejected` |
+| duplicate tool names | `tests/test_gateway.py` | `GatewayTests.test_duplicate_tools_and_repeating_cursor_rejected` |
+| repeating pagination cursor | `tests/test_gateway.py` | `GatewayTests.test_duplicate_tools_and_repeating_cursor_rejected` |
+| absolute cwd | `tests/test_gateway.py` | `ConfigTests.test_relative_command_and_cwd_rejected` |
+| catalog timeout | `tests/test_gateway.py` | `GatewayTests.test_slow_upstream_list_tools_times_out` |
+| sensitive object keys | `tests/test_security.py` | `SecurityTests.test_sensitive_dictionary_key_blocks` |
+| output schema after redaction | `tests/test_gateway.py` | `GatewayTests.test_redaction_schema_conflict_blocks` |
+| listing hides unapproved tools | `tests/test_gateway.py`, `tests/test_stdio.py` | `GatewayTests.test_mutation_between_list_and_call`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| upstream metadata removed | `tests/test_gateway.py` | `GatewayTests.test_metadata_removed_and_structured_secrets_redacted` |
+| binary or resource content rejected | `tests/test_gateway.py` | **GAP:** `GatewayTests.test_nontext_content_blocks` asserts only `isError`. Disabling the explicit rejection still fail-closes later, so the mutation is not caught. |
+| server aliases cannot contain `__` | — | **GAP:** no test |
+| diff escapes control and non-ASCII characters | — | **GAP:** no test |
+| upstream stderr discarded | — | **GAP:** no test |
+| `secret_env` values not forwarded upstream | — | **GAP:** no test |
+| no wildcard policy entries | — | **GAP:** no test |
+| commands never run through a shell | — | **GAP:** no test |
+| approval is never an MCP tool | — | **GAP:** no test |
+| prompts, resources, sampling, elicitation, and upstream initialization instructions are not proxied | — | **GAP:** no test |
