@@ -1,12 +1,28 @@
+import asyncio
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mcp import types
-from mcp_gateway.gateway import Gateway, catalog
+from mcp_gateway.gateway import (
+    MAX_DEFINITION_BYTES,
+    MAX_RESULT_BYTES,
+    MAX_TOOLS,
+    Gateway,
+    catalog,
+    load_config,
+)
 from mcp_gateway.security import GuardError, digest
-from mcp_gateway.state import Audit
+from mcp_gateway.state import Audit, write_json
+
+GENERIC_CALL_ERROR = (
+    "Gateway blocked the call or could not safely return its result. "
+    "Check the local audit log."
+)
+SECRET_ENV = "MCP_GATEWAY_TEST_SECRET"
 
 
 class FakeSession:
@@ -61,6 +77,14 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.audit = Audit(Path(self.temp.name) / "audit.jsonl")
         self.gateway = Gateway(
             self.config, {"demo": self.session}, self.pins, self.audit
+        )
+
+    def audit_text(self):
+        return self.audit.path.read_text()
+
+    def pin_current_tool(self):
+        self.pins["demo/add"]["definition"] = self.session.tool.model_dump(
+            mode="json", by_alias=True, exclude_none=True
         )
 
     async def test_list_and_redacted_call(self):
@@ -164,3 +188,141 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         self.session.list_tools_impl = pages
         self.assertEqual(list(await catalog(self.session)), ["add"])
+
+    async def test_oversized_tool_definition_rejected(self):
+        self.session.tool.description = "x" * (MAX_DEFINITION_BYTES + 1)
+        with self.assertRaises(GuardError):
+            await catalog(self.session)
+
+    async def test_oversized_arguments_blocked_without_forwarding(self):
+        self.session.tool.inputSchema = {
+            "type": "object",
+            "properties": {"payload": {"type": "string"}},
+            "required": ["payload"],
+            "additionalProperties": False,
+        }
+        self.pin_current_tool()
+        arguments = {"payload": "x" * MAX_RESULT_BYTES}
+        result = await self.gateway.call_tool("demo__add", arguments)
+        self.assertTrue(result.isError)
+        self.assertEqual(self.session.calls, 0)
+        audit = self.audit_text()
+        self.assertIn('"event":"call_blocked"', audit)
+        self.assertNotIn('"event":"call_forwarded"', audit)
+        self.assertNotIn(arguments["payload"][:64], audit)
+
+    async def test_oversized_upstream_response_blocked(self):
+        self.session.result = types.CallToolResult(
+            content=[types.TextContent(type="text", text="y" * (MAX_RESULT_BYTES + 1))]
+        )
+        result = await self.gateway.call_tool("demo__add", {"a": 1})
+        self.assertTrue(result.isError)
+        self.assertEqual(self.session.calls, 1)
+        audit = self.audit_text()
+        self.assertIn('"event":"call_forwarded"', audit)
+        self.assertIn('"event":"call_failed"', audit)
+        self.assertNotIn("y" * 64, audit)
+
+    async def test_catalog_rejects_too_many_tools(self):
+        async def many(cursor=None):
+            return types.ListToolsResult(
+                tools=[
+                    types.Tool(name=f"tool{i}", inputSchema={"type": "object"})
+                    for i in range(MAX_TOOLS + 1)
+                ]
+            )
+
+        self.session.list_tools_impl = many
+        with self.assertRaises(GuardError):
+            await catalog(self.session)
+
+    async def test_catalog_rejects_excessive_pagination(self):
+        async def endless(cursor=None):
+            index = 0 if cursor is None else int(cursor) + 1
+            return types.ListToolsResult(tools=[], nextCursor=str(index))
+
+        self.session.list_tools_impl = endless
+        with self.assertRaises(GuardError):
+            await catalog(self.session)
+
+    async def test_slow_upstream_call_times_out(self):
+        async def slow(name, arguments):
+            self.session.calls += 1
+            await asyncio.sleep(0.3)
+            return self.session.result
+
+        self.session.call_tool_impl = slow
+        with patch("mcp_gateway.gateway.TIMEOUT", 0.05):
+            result = await self.gateway.call_tool("demo__add", {"a": 1})
+        self.assertTrue(result.isError)
+        block = result.content[0]
+        self.assertIsInstance(block, types.TextContent)
+        self.assertEqual(block.text, GENERIC_CALL_ERROR)
+        self.assertEqual(self.session.calls, 1)
+        audit = self.audit_text()
+        self.assertIn('"event":"call_forwarded"', audit)
+        self.assertIn('"event":"call_failed"', audit)
+        self.assertNotIn("TimeoutError", audit)
+        self.assertNotIn("TimeoutError", result.model_dump_json())
+
+    async def test_slow_upstream_list_tools_times_out(self):
+        async def slow(cursor=None):
+            await asyncio.sleep(0.3)
+            return types.ListToolsResult(tools=[self.session.tool])
+
+        self.session.list_tools_impl = slow
+        with patch("mcp_gateway.gateway.TIMEOUT", 0.05):
+            with self.assertRaises(TimeoutError):
+                await catalog(self.session)
+            self.assertEqual(await self.gateway.list_tools(), [])
+        audit = self.audit_text()
+        self.assertIn('"event":"catalog_unavailable"', audit)
+        self.assertIn('"server":"demo"', audit)
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "gateway.json"
+        self.config = {
+            "servers": {
+                "demo": {
+                    "command": sys.executable,
+                    "args": [],
+                    "cwd": self.temp.name,
+                }
+            },
+            "policy": {"allow": [], "deny": []},
+        }
+
+    def write(self):
+        write_json(self.path, self.config)
+
+    def test_relative_command_and_cwd_rejected(self):
+        for command in ("python3", "./server.py"):
+            self.config["servers"]["demo"]["command"] = command
+            self.write()
+            with self.assertRaises(GuardError):
+                load_config(self.path)
+        self.config["servers"]["demo"]["command"] = sys.executable
+        self.config["servers"]["demo"]["cwd"] = "relative-cwd"
+        self.write()
+        with self.assertRaises(GuardError):
+            load_config(self.path)
+
+    def test_missing_or_empty_secret_env_rejected(self):
+        self.config["secret_env"] = [SECRET_ENV]
+        self.write()
+        with patch.dict(os.environ):
+            os.environ.pop(SECRET_ENV, None)
+            with self.assertRaises(GuardError):
+                load_config(self.path)
+        with (
+            patch.dict(os.environ, {SECRET_ENV: ""}),
+            self.assertRaises(GuardError),
+        ):
+            load_config(self.path)
+        with patch.dict(os.environ, {SECRET_ENV: "present"}):
+            loaded = load_config(self.path)
+        self.assertEqual(loaded["secret_env"], [SECRET_ENV])
