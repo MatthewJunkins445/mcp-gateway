@@ -14,6 +14,8 @@ from mcp_gateway.gateway import (
     Gateway,
     catalog,
     load_config,
+    load_pins,
+    serve,
 )
 from mcp_gateway.security import GuardError, digest
 from mcp_gateway.state import Audit, write_json
@@ -23,6 +25,7 @@ GENERIC_CALL_ERROR = (
     "Check the local audit log."
 )
 SECRET_ENV = "MCP_GATEWAY_TEST_SECRET"
+OPAQUE_SECRET = "opaque_env_val_xyz_991"
 
 
 class FakeSession:
@@ -164,7 +167,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await self.gateway.call_tool("demo__add", {"a": 1})
         self.assertEqual(self.session.calls, 0)
 
-    async def test_duplicate_tools_and_repeating_cursor_rejected(self):
+    async def test_duplicate_tool_names_rejected(self):
         async def duplicate(cursor=None):
             return types.ListToolsResult(tools=[self.session.tool, self.session.tool])
 
@@ -172,8 +175,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GuardError):
             await catalog(self.session)
 
+    async def test_repeating_cursor_rejected(self):
+        remaining = ["same", "same", None]
+
         async def repeat(cursor=None):
-            return types.ListToolsResult(tools=[], nextCursor="same")
+            next_cursor = remaining.pop(0) if remaining else None
+            return types.ListToolsResult(tools=[], nextCursor=next_cursor)
 
         self.session.list_tools_impl = repeat
         with self.assertRaises(GuardError):
@@ -237,13 +244,91 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             await catalog(self.session)
 
     async def test_catalog_rejects_excessive_pagination(self):
-        async def endless(cursor=None):
+        async def bounded(cursor=None):
             index = 0 if cursor is None else int(cursor) + 1
+            if index > MAX_TOOLS:
+                return types.ListToolsResult(tools=[], nextCursor=None)
             return types.ListToolsResult(tools=[], nextCursor=str(index))
 
-        self.session.list_tools_impl = endless
+        self.session.list_tools_impl = bounded
         with self.assertRaises(GuardError):
             await catalog(self.session)
+
+    async def test_catalog_rejects_external_input_schema_ref(self):
+        self.session.tool.inputSchema = {
+            "type": "object",
+            "properties": {"x": {"$ref": "https://example.com/schema"}},
+        }
+        with self.assertRaises(GuardError):
+            await catalog(self.session)
+
+    async def test_catalog_rejects_external_output_schema_ref(self):
+        self.session.tool.outputSchema = {
+            "type": "object",
+            "properties": {"x": {"$ref": "https://example.com/schema"}},
+        }
+        with self.assertRaises(GuardError):
+            await catalog(self.session)
+
+    async def _assert_live_server_change_blocks(self):
+        result = await self.gateway.call_tool("demo__add", {"a": 1})
+        self.assertTrue(result.isError)
+        self.assertEqual(self.session.calls, 0)
+        self.assertEqual(await self.gateway.list_tools(), [])
+
+    async def test_live_command_change_blocks(self):
+        self.assertEqual(
+            [tool.name for tool in await self.gateway.list_tools()], ["demo__add"]
+        )
+        self.spec["command"] = str(Path(self.temp.name) / "other-python")
+        await self._assert_live_server_change_blocks()
+
+    async def test_live_args_change_blocks(self):
+        self.assertEqual(
+            [tool.name for tool in await self.gateway.list_tools()], ["demo__add"]
+        )
+        self.spec["args"] = ["--changed"]
+        await self._assert_live_server_change_blocks()
+
+    async def test_live_cwd_change_blocks(self):
+        self.assertEqual(
+            [tool.name for tool in await self.gateway.list_tools()], ["demo__add"]
+        )
+        self.spec["cwd"] = str(Path(self.temp.name) / "other-cwd")
+        Path(self.spec["cwd"]).mkdir()
+        await self._assert_live_server_change_blocks()
+
+    def _gateway_with_opaque_secret(self):
+        self.config["secret_env"] = [SECRET_ENV]
+        return Gateway(self.config, {"demo": self.session}, self.pins, self.audit)
+
+    async def test_secret_env_opaque_literal_redacted_in_text(self):
+        with patch.dict(os.environ, {SECRET_ENV: OPAQUE_SECRET}):
+            gateway = self._gateway_with_opaque_secret()
+            self.session.result = types.CallToolResult(
+                content=[
+                    types.TextContent(
+                        type="text", text=f"upstream returned {OPAQUE_SECRET}"
+                    )
+                ]
+            )
+            result = await gateway.call_tool("demo__add", {"a": 1})
+        self.assertFalse(result.isError)
+        dumped = result.model_dump_json()
+        self.assertNotIn(OPAQUE_SECRET, dumped)
+        self.assertIn("[REDACTED]", dumped)
+
+    async def test_secret_env_opaque_literal_redacted_in_structured(self):
+        with patch.dict(os.environ, {SECRET_ENV: OPAQUE_SECRET}):
+            gateway = self._gateway_with_opaque_secret()
+            self.session.result = types.CallToolResult(
+                content=[types.TextContent(type="text", text="safe")],
+                structuredContent={"note": OPAQUE_SECRET, "n": 3},
+            )
+            result = await gateway.call_tool("demo__add", {"a": 1})
+        self.assertFalse(result.isError)
+        self.assertEqual(result.structuredContent, {"note": "[REDACTED]", "n": 3})
+        self.assertNotIn(OPAQUE_SECRET, result.model_dump_json())
 
     async def test_slow_upstream_call_times_out(self):
         async def slow(name, arguments):
@@ -326,3 +411,35 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {SECRET_ENV: "present"}):
             loaded = load_config(self.path)
         self.assertEqual(loaded["secret_env"], [SECRET_ENV])
+
+    def test_load_pins_rejects_external_schema_refs(self):
+        path = Path(self.temp.name) / "tools.lock.json"
+        write_json(
+            path,
+            {
+                "version": 1,
+                "tools": {
+                    "demo/add": {
+                        "definition": {
+                            "name": "add",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"$ref": "https://example.com/schema"}
+                                },
+                            },
+                        },
+                        "server_digest": "a" * 64,
+                    }
+                },
+            },
+        )
+        with self.assertRaises(GuardError):
+            load_pins(path)
+
+    def test_serve_disables_sdk_input_validation(self):
+        import inspect
+
+        source = inspect.getsource(serve)
+        self.assertIn("validate_input=False", source)
+        self.assertNotIn("validate_input=True", source)
