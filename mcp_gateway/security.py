@@ -143,6 +143,10 @@ _AUTH_LINE = re.compile(
     r"(?P<sep>\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)",
     re.IGNORECASE,
 )
+_AUTH_HEAD = re.compile(
+    r"(?<![A-Za-z0-9_-])(?P<q>[\"']?)authorization(?P=q)\s*[:=]\s*(?=[^\r\n])",
+    re.IGNORECASE,
+)
 _COOKIE_LINE = re.compile(
     r'(?<![A-Za-z0-9_-])(?P<key_quote>["\']?)(?P<key>set-cookie|cookie)(?P=key_quote)'
     r"(?P<sep>\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)",
@@ -448,12 +452,20 @@ def _apply_main_assignments(text: str) -> str:
     return "".join(parts)
 
 
+def _auth_line_covers(text: str, start: int) -> bool:
+    if start > 0 and text[start - 1] in "\"'":
+        return _AUTH_HEAD.match(text, start - 1) is not None
+    return _AUTH_HEAD.match(text, start) is not None
+
+
 def _main_assignment_span(
     match: re.Match[str], text: str, json_safe: bool, real_json_key: bool = False
 ) -> tuple[str, int]:
     value = match.group("value")
     matched = match.group(0)
-    if "authorization" in matched.casefold() and (not json_safe or real_json_key):
+    if "authorization" in matched.casefold() and (
+        real_json_key or (not json_safe and _auth_line_covers(text, match.start()))
+    ):
         return matched, match.end()
     if not json_safe:
         if value[:1] in "\"'":

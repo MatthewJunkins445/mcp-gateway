@@ -1028,6 +1028,40 @@ class SecurityTests(unittest.TestCase):
                 cleaned = self.assert_secret_redacted(text, secret)
                 self.assertIn("trailing", cleaned)
 
+    def test_prefixed_and_quoted_authorization_assignments_are_redacted(self):
+        cases = [
+            ('--authorization="FAKE', "FAKE"),
+            (
+                'Get "https://h/x?x-authorization = {a=FSEC000433Z}',
+                "FSEC000433Z",
+            ),
+            (
+                "{\"m\":\"x b'authorization' = FSEC000504Z; path=/'}",
+                "FSEC000504Z",
+            ),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
+        quoted_header = '"Authorization: Basic FAKE"'
+        cleaned = redact_text(quoted_header)
+        self.assertNotIn("FAKE", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+        json_header = '{"m":"Authorization: Basic FAKE","ok":true}'
+        cleaned_json = redact_text(json_header)
+        self.assertNotIn("FAKE", cleaned_json)
+        self.assertIn("[REDACTED]", cleaned_json)
+        parsed = json.loads(cleaned_json)
+        self.assertEqual(parsed["ok"], True)
+        self.assertNotIn("FAKE", json.dumps(parsed))
+
+    def test_repeated_authorization_basic_headers_are_linear_time(self):
+        text = "authorization: basic " * 50_000
+        self.assertEqual(len(text), 1_050_000)
+        self.assert_redact_text_completes_quickly(text, limit=2.0)
+
     def test_external_schema_refs_block(self):
         for ref in ("https://example.com/schema", "file:///etc/passwd"):
             with self.subTest(ref=ref), self.assertRaises(GuardError):
