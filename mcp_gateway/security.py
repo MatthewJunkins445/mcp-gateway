@@ -1,6 +1,7 @@
 """Deterministic pins, bounded schema validation, and response redaction."""
 
 import base64
+import functools
 import hashlib
 import json
 import re
@@ -64,6 +65,9 @@ _SECRET_WORDS = (
     "dsn",
     "jwt",
 )
+_COMPACT_SECRET_WORDS = tuple(
+    re.sub(r"[^a-z0-9]+", "", word.casefold()) for word in _SECRET_WORDS
+)
 _HARMLESS_COUNT_KEYS = frozenset(
     {
         "tokencount",
@@ -81,7 +85,7 @@ _NUMERIC_LITERAL = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?\Z")
 _DQ_VALUE = r'"(?:\\.|[^"\\\r\n])*"'
 _SQ_VALUE = r"'(?:\\.|[^'\\\r\n])*'"
 _QUOTED_VALUE = rf"(?:{_DQ_VALUE}|{_SQ_VALUE})"
-_ASSIGNMENT_VALUE = rf"(?:{_QUOTED_VALUE}|[^\s,;}}{{\]]+)"
+_ASSIGNMENT_VALUE = rf"(?:{_QUOTED_VALUE}|\{{[^{{}}\"'\r\n:=]*\}}|[^\s,;:=}}{{\]]+)"
 TOKEN_PATTERNS = [
     re.compile(
         r"-----BEGIN PGP PRIVATE KEY BLOCK-----.*?"
@@ -133,25 +137,35 @@ _COOKIE_ASSIGNMENT = re.compile(
     re.IGNORECASE,
 )
 _KEY_ASSIGNMENT = re.compile(
-    r'(?<![A-Za-z0-9_-])(?P<key_quote>["\']?)(?P<key>[A-Za-z_][A-Za-z0-9_-]{0,127})'
-    r"(?P=key_quote)(?P<sep>\s*[:=]\s*)"
+    r"(?<![A-Za-z0-9_.-])(?:"
+    r'(?P<key_quote>["\'])(?P<key>(?:\\.|[^"\'\\\r\n]){1,256})(?P=key_quote)'
+    r"|"
+    r"(?P<bare_key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
+    r")(?P<sep>\s*[:=]\s*)"
     rf"(?P<value>{_ASSIGNMENT_VALUE})"
+)
+_ESCAPED_ASSIGNMENT = re.compile(
+    r'\\"(?P<key>(?:\\\\.|[^"\\]){1,256})\\"\s*:\s*\\"(?P<value>(?:\\\\.|[^"\\])*)\\"'
 )
 
 
+@functools.lru_cache(maxsize=4096)
 def _compact_key(key: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", key.casefold())
 
 
+@functools.lru_cache(maxsize=4096)
 def is_harmless_count_key(key: str) -> bool:
     return _compact_key(key) in _HARMLESS_COUNT_KEYS
 
 
+@functools.lru_cache(maxsize=4096)
 def key_contains_secret_word(key: str) -> bool:
     folded = key.casefold()
     compact = _compact_key(key)
     return any(
-        word in folded or _compact_key(word) in compact for word in _SECRET_WORDS
+        word in folded or compact_word in compact
+        for word, compact_word in zip(_SECRET_WORDS, _COMPACT_SECRET_WORDS, strict=True)
     )
 
 
@@ -179,18 +193,26 @@ def _json_container(text: str) -> Any:
         return None
     try:
         value = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
     return value if isinstance(value, (dict, list)) else None
 
 
+def _assignment_key(match: re.Match[str]) -> tuple[str, str]:
+    groups = match.groupdict()
+    if groups.get("key"):
+        return groups["key"], groups.get("key_quote") or ""
+    return groups["bare_key"], ""
+
+
 def _redact_assignment(match: re.Match[str]) -> str:
-    key = match.group("key")
+    key, key_quote = _assignment_key(match)
     value = match.group("value")
     raw_value = value[1:-1] if value[:1] in "\"'" and len(value) >= 2 else value
+    if raw_value.startswith("{") and raw_value.endswith("}") and len(raw_value) >= 2:
+        raw_value = raw_value[1:-1]
     if not is_secret_key(key, raw_value, check_value=True):
         return match.group(0)
-    key_quote = match.group("key_quote")
     if key_quote:
         if value[:1] in "\"'":
             quote_char = value[0]
@@ -201,6 +223,34 @@ def _redact_assignment(match: re.Match[str]) -> str:
             redacted_value = "[REDACTED]"
         return f"{key_quote}{key}{key_quote}{match.group('sep')}{redacted_value}"
     return "[REDACTED]"
+
+
+def _apply_assignment(pattern: re.Pattern[str], text: str, repl) -> str:
+    parts: list[str] = []
+    pos = 0
+    while pos < len(text):
+        match = pattern.search(text, pos)
+        if match is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos : match.start()])
+        replacement = repl(match)
+        value_start = match.start("value")
+        if replacement == match.group(0) and value_start > match.start():
+            parts.append(text[match.start() : value_start])
+            pos = value_start
+        else:
+            parts.append(replacement)
+            pos = match.end()
+    return "".join(parts)
+
+
+def _redact_escaped_assignment(match: re.Match[str]) -> str:
+    key = match.group("key")
+    value = match.group("value")
+    if not is_secret_key(key, value, check_value=True):
+        return match.group(0)
+    return f'\\"{key}\\": \\"[REDACTED]\\"'
 
 
 def _literal_variants(secret: str) -> set[str]:
@@ -235,42 +285,72 @@ def _redact_plain_text(text: str, literals=()) -> str:
         text = text.replace(secret, "[REDACTED]")
     for pattern in TOKEN_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
-    text = _AUTH_ASSIGNMENT.sub(_redact_assignment, text)
-    text = _COOKIE_ASSIGNMENT.sub(_redact_assignment, text)
-    text = _KEY_ASSIGNMENT.sub(_redact_assignment, text)
+    text = _apply_assignment(_AUTH_ASSIGNMENT, text, _redact_assignment)
+    text = _apply_assignment(_COOKIE_ASSIGNMENT, text, _redact_assignment)
+    text = _ESCAPED_ASSIGNMENT.sub(_redact_escaped_assignment, text)
+    text = _apply_assignment(_KEY_ASSIGNMENT, text, _redact_assignment)
     for pattern in VALUE_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
     return text
 
 
-def redact_text(text, literals=(), depth=0) -> str:
-    if depth < _MAX_JSON_DEPTH:
-        parsed = _json_container(text)
-        if parsed is not None:
-            return json.dumps(redact(parsed, literals, depth + 1))
-    return _redact_plain_text(text, literals)
+def _serialize_json(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def redact(value, literals=(), depth=0) -> Any:
+def _redact_json(value: Any, literals=(), depth=0) -> tuple[Any, bool]:
     if isinstance(value, str):
         if depth < _MAX_JSON_DEPTH:
             parsed = _json_container(value)
             if parsed is not None:
-                return json.dumps(redact(parsed, literals, depth + 1))
-        return _redact_plain_text(value, literals)
+                redacted, changed = _redact_json(parsed, literals, depth + 1)
+                if not changed:
+                    return value, False
+                return _serialize_json(redacted), True
+        redacted = _redact_plain_text(value, literals)
+        return redacted, redacted != value
     if isinstance(value, list):
-        return [redact(item, literals, depth) for item in value]
+        changed = False
+        items = []
+        for item in value:
+            redacted, item_changed = _redact_json(item, literals, depth)
+            items.append(redacted)
+            changed = changed or item_changed
+        return items, changed
     if isinstance(value, dict):
+        changed = False
         result = {}
         for key, item in value.items():
             if redact_text(key, literals, depth) != key:
                 raise GuardError("Response contains sensitive object keys")
             if is_secret_key(key, item, check_value=True):
                 result[key] = "[REDACTED]"
+                changed = changed or item != "[REDACTED]"
             else:
-                result[key] = redact(item, literals, depth)
-        return result
-    return value
+                redacted, item_changed = _redact_json(item, literals, depth)
+                result[key] = redacted
+                changed = changed or item_changed
+        return result, changed
+    return value, False
+
+
+def redact_text(text, literals=(), depth=0) -> str:
+    if depth < _MAX_JSON_DEPTH:
+        parsed = _json_container(text)
+        if parsed is not None:
+            redacted, changed = _redact_json(parsed, literals, depth + 1)
+            if not changed:
+                return text
+            return _serialize_json(redacted)
+    return _redact_plain_text(text, literals)
+
+
+def redact(value, literals=(), depth=0) -> Any:
+    redacted, _changed = _redact_json(value, literals, depth)
+    return redacted
 
 
 def permitted(key, policy):

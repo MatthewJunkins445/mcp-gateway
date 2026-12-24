@@ -1,6 +1,7 @@
 import base64
 import copy
 import json
+import re
 import signal
 import tempfile
 import time
@@ -8,6 +9,8 @@ import unittest
 from pathlib import Path
 from urllib.parse import quote, quote_plus
 
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from mcp_gateway.security import (
     GuardError,
     check_pin,
@@ -16,6 +19,30 @@ from mcp_gateway.security import (
     validate_schema,
 )
 from mcp_gateway.state import Audit, exclusive_state, read_json, write_json
+
+# Frozen copy of main (5cf8111) text-redaction patterns for differential checks.
+_MAIN_PATTERNS = [
+    re.compile(
+        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----",
+        re.DOTALL,
+    ),
+    re.compile(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"
+    ),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE),
+    re.compile(
+        r"""(?i)\b(?:password|passwd|secret|token|api[_-]?key|authorization)\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)"""
+    ),
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+]
+
+
+def _main_redact_text(text, literals=()):
+    for secret in sorted(literals, key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    for pattern in _MAIN_PATTERNS:
+        text = pattern.sub("[REDACTED]", text)
+    return text
 
 
 class SecurityTests(unittest.TestCase):
@@ -693,6 +720,28 @@ class SecurityTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(redact_text(value), "[REDACTED]")
 
+    def test_quoted_dotted_keys_braced_values_and_escaped_json_are_redacted(self):
+        cases = [
+            ('log: {"spring.datasource.password": "FAKE"} end', "FAKE"),
+            ("password={FAKE}", "FAKE"),
+            (r"err {\"password\": \"FAKE\"}", "FAKE"),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                cleaned = redact_text(text)
+                self.assertNotIn(secret, cleaned)
+                self.assertIn("[REDACTED]", cleaned)
+
+    def test_untouched_json_is_preserved_byte_for_byte(self):
+        cases = [
+            '{"a":1,"a":2}',
+            '{"n": 1e400}',
+            '{"café":  "crème"}',
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(redact_text(text), text)
+
     def test_main_baseline_secrets_remain_redacted(self):
         """Permanent regression: secrets that main already redacts stay redacted."""
         structured_keys = [
@@ -749,6 +798,55 @@ class SecurityTests(unittest.TestCase):
             with self.subTest(ref=ref), self.assertRaises(GuardError):
                 validate_schema({"type": "object", "properties": {"x": {"$ref": ref}}})
         validate_schema({"$defs": {"x": {"type": "string"}}, "$ref": "#/$defs/x"})
+
+
+class HypothesisDifferentialTests(unittest.TestCase):
+    @settings(derandomize=True, max_examples=200, deadline=None, database=None)
+    @given(
+        prefix=st.sampled_from(["", "log: ", "err ", "db "]),
+        key=st.sampled_from(
+            [
+                "password",
+                "passwd",
+                "secret",
+                "token",
+                "api_key",
+                "api-key",
+                "authorization",
+                "spring.datasource.password",
+                "my password",
+                "DB_PASSWORD",
+                "accessToken",
+                "userpasswordhash",
+            ]
+        ),
+        sep=st.sampled_from(["=", ":", " = ", ": "]),
+        quoting=st.sampled_from(["double", "single", "escaped", "braced", "unquoted"]),
+        suffix=st.sampled_from(["", " end", " trailing"]),
+        secret=st.just("FAKESECRETVALUE"),
+    )
+    def test_main_hidden_secrets_stay_hidden(
+        self, prefix, key, sep, quoting, suffix, secret
+    ):
+        if quoting == "double":
+            body = f'{{"{key}"{sep}"{secret}"}}'
+        elif quoting == "single":
+            body = f"{{'{key}'{sep}'{secret}'}}"
+        elif quoting == "escaped":
+            body = f'{{\\"{key}\\"{sep}\\"{secret}\\"}}'
+        elif quoting == "braced":
+            body = f"{key}={{{secret}}}"
+        else:
+            body = f"{key}{sep}{secret}"
+        text = f"{prefix}{body}{suffix}"
+        main_clean = _main_redact_text(text)
+        our_clean = redact_text(text)
+        if secret not in main_clean:
+            self.assertNotIn(
+                secret,
+                our_clean,
+                f"main hid {secret!r} in {text!r} but current redaction left it exposed",
+            )
 
 
 class StateTests(unittest.TestCase):
