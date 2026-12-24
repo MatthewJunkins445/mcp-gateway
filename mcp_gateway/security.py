@@ -85,7 +85,9 @@ _NUMERIC_LITERAL = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?\Z")
 _DQ_VALUE = r'"(?:\\.|[^"\\\r\n])*"'
 _SQ_VALUE = r"'(?:\\.|[^'\\\r\n])*'"
 _QUOTED_VALUE = rf"(?:{_DQ_VALUE}|{_SQ_VALUE})"
-_ASSIGNMENT_VALUE = rf"(?:{_QUOTED_VALUE}|\{{[^{{}}\"'\r\n:=]*\}}|[^\s,;:=}}{{\]]+)"
+_BRACED_VALUE = r"\{[^\}\r\n]*\}"
+_UNQUOTED_VALUE = r"[^\s,;}]+"
+_ASSIGNMENT_VALUE = rf"(?:{_QUOTED_VALUE}|{_BRACED_VALUE}|{_UNQUOTED_VALUE})"
 TOKEN_PATTERNS = [
     re.compile(
         r"-----BEGIN PGP PRIVATE KEY BLOCK-----.*?"
@@ -136,14 +138,16 @@ _COOKIE_ASSIGNMENT = re.compile(
     rf"(?P<value>{_QUOTED_VALUE}|[^\r\n]+)",
     re.IGNORECASE,
 )
-_KEY_ASSIGNMENT = re.compile(
+_KEY_HEAD = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:"
-    r'(?P<key_quote>["\'])(?P<key>(?:\\.|[^"\'\\\r\n]){1,256})(?P=key_quote)'
+    r'"(?P<dq_key>(?:\\.|[^"\r\n]){1,256})"'
+    r"|"
+    r"'(?P<sq_key>(?:\\.|[^'\r\n]){1,256})'"
     r"|"
     r"(?P<bare_key>[A-Za-z_][A-Za-z0-9_.-]{0,127})"
     r")(?P<sep>\s*[:=]\s*)"
-    rf"(?P<value>{_ASSIGNMENT_VALUE})"
 )
+_ASSIGNMENT_VALUE_RE = re.compile(_ASSIGNMENT_VALUE)
 _ESCAPED_ASSIGNMENT = re.compile(
     r'\\"(?P<key>(?:\\\\.|[^"\\]){1,256})\\"\s*:\s*\\"(?P<value>(?:\\\\.|[^"\\])*)\\"'
 )
@@ -200,19 +204,26 @@ def _json_container(text: str) -> Any:
 
 def _assignment_key(match: re.Match[str]) -> tuple[str, str]:
     groups = match.groupdict()
-    if groups.get("key"):
-        return groups["key"], groups.get("key_quote") or ""
-    return groups["bare_key"], ""
+    dq_key = groups.get("dq_key")
+    if dq_key is not None:
+        return dq_key, '"'
+    sq_key = groups.get("sq_key")
+    if sq_key is not None:
+        return sq_key, "'"
+    key = groups.get("key")
+    if key:
+        return key, groups.get("key_quote") or ""
+    return groups.get("bare_key") or "", ""
 
 
-def _redact_assignment(match: re.Match[str]) -> str:
-    key, key_quote = _assignment_key(match)
-    value = match.group("value")
+def _raw_assignment_value(value: str) -> str:
     raw_value = value[1:-1] if value[:1] in "\"'" and len(value) >= 2 else value
     if raw_value.startswith("{") and raw_value.endswith("}") and len(raw_value) >= 2:
-        raw_value = raw_value[1:-1]
-    if not is_secret_key(key, raw_value, check_value=True):
-        return match.group(0)
+        return raw_value[1:-1]
+    return raw_value
+
+
+def _format_redacted_assignment(key: str, key_quote: str, sep: str, value: str) -> str:
     if key_quote:
         if value[:1] in "\"'":
             quote_char = value[0]
@@ -221,8 +232,16 @@ def _redact_assignment(match: re.Match[str]) -> str:
             redacted_value = '"[REDACTED]"'
         else:
             redacted_value = "[REDACTED]"
-        return f"{key_quote}{key}{key_quote}{match.group('sep')}{redacted_value}"
+        return f"{key_quote}{key}{key_quote}{sep}{redacted_value}"
     return "[REDACTED]"
+
+
+def _redact_assignment(match: re.Match[str]) -> str:
+    key, key_quote = _assignment_key(match)
+    value = match.group("value")
+    if not is_secret_key(key, _raw_assignment_value(value), check_value=True):
+        return match.group(0)
+    return _format_redacted_assignment(key, key_quote, match.group("sep"), value)
 
 
 def _apply_assignment(pattern: re.Pattern[str], text: str, repl) -> str:
@@ -242,6 +261,40 @@ def _apply_assignment(pattern: re.Pattern[str], text: str, repl) -> str:
         else:
             parts.append(replacement)
             pos = match.end()
+    return "".join(parts)
+
+
+def _apply_key_assignments(text: str) -> str:
+    parts: list[str] = []
+    pos = 0
+    while pos < len(text):
+        match = _KEY_HEAD.search(text, pos)
+        if match is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos : match.start()])
+        key, key_quote = _assignment_key(match)
+        value_start = match.end()
+        # Classify the key before consuming a value so non-secret heads cannot
+        # rescan a long tail on every identifier.
+        if not key_contains_secret_word(key):
+            parts.append(text[match.start() : value_start])
+            pos = value_start if value_start > match.start() else match.start() + 1
+            continue
+        value_match = _ASSIGNMENT_VALUE_RE.match(text, value_start)
+        if value_match is None:
+            parts.append(text[match.start() : value_start])
+            pos = value_start if value_start > match.start() else match.start() + 1
+            continue
+        value = value_match.group(0)
+        if not is_secret_key(key, _raw_assignment_value(value), check_value=True):
+            parts.append(text[match.start() : value_match.end()])
+            pos = value_match.end()
+            continue
+        parts.append(
+            _format_redacted_assignment(key, key_quote, match.group("sep"), value)
+        )
+        pos = value_match.end()
     return "".join(parts)
 
 
@@ -288,7 +341,7 @@ def _redact_plain_text(text: str, literals=()) -> str:
     text = _apply_assignment(_AUTH_ASSIGNMENT, text, _redact_assignment)
     text = _apply_assignment(_COOKIE_ASSIGNMENT, text, _redact_assignment)
     text = _ESCAPED_ASSIGNMENT.sub(_redact_escaped_assignment, text)
-    text = _apply_assignment(_KEY_ASSIGNMENT, text, _redact_assignment)
+    text = _apply_key_assignments(text)
     for pattern in VALUE_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
     return text

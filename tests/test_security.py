@@ -504,6 +504,11 @@ class SecurityTests(unittest.TestCase):
                 :1_000_000
             ],
             "url_unbounded": ("postgres://user:pass@" + ("h" * 1_000_000))[:1_000_000],
+            "assignment_equals": self._repeat_to_size("password=a=b="),
+            "assignment_colon": self._repeat_to_size("token:pre:"),
+            "braced_colon": self._repeat_to_size("token={a:"),
+            "quoted_apos_key": self._repeat_to_size('"user\'s password": "'),
+            "quoted_dq_key": self._repeat_to_size("'user\"password': '"),
         }
         for name, text in cases.items():
             with self.subTest(pattern=name, length=len(text)):
@@ -742,6 +747,44 @@ class SecurityTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(redact_text(text), text)
 
+    def test_assignment_values_with_equals_colons_braces_and_brackets_are_redacted(
+        self,
+    ):
+        cases = [
+            ("password=abc=FAKE_EQ_VAL", "FAKE_EQ_VAL"),
+            ("token:pre:FAKESEC000090TAIL", "FAKESEC000090TAIL"),
+            ("password=pre{FAKE_BRACE_VAL}", "FAKE_BRACE_VAL"),
+            ("password=pre]FAKE_BRACKET_VAL", "FAKE_BRACKET_VAL"),
+            ("password=abc==", "abc=="),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                cleaned = self.assert_secret_redacted(text, secret)
+                self.assertNotIn(secret, cleaned)
+                if "}" not in text:
+                    self.assertEqual(cleaned, "[REDACTED]")
+
+    def test_braced_assignment_values_with_colons_equals_and_quotes_are_redacted(self):
+        cases = [
+            ("token = {a:FAKESEC000037TAIL}", "FAKESEC000037TAIL"),
+            ("password={a=FAKESEC000059TAIL}", "FAKESEC000059TAIL"),
+            ('secret:{"inner":"FAKESEC000014TAIL"}', "FAKESEC000014TAIL"),
+            ("password={FAKE}", "FAKE"),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
+    def test_quoted_keys_may_contain_the_opposite_quote_character(self):
+        cases = [
+            ('log: {"user\'s password": "FAKE_APOS_1"} end', "FAKE_APOS_1"),
+            ("log: {'user\"password': 'FAKE_DQ_1'} end", "FAKE_DQ_1"),
+            ('{"user\'s password": "FAKE_APOS_JSON"}', "FAKE_APOS_JSON"),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
     def test_main_baseline_secrets_remain_redacted(self):
         """Permanent regression: secrets that main already redacts stay redacted."""
         structured_keys = [
@@ -778,16 +821,36 @@ class SecurityTests(unittest.TestCase):
             "token=fake-main-baseline-secret",
             "api_key=fake-main-baseline-secret",
             "authorization=fake-main-baseline-secret",
+            "password=abc=FAKE_EQ_VAL",
+            "token:pre:FAKESEC000090TAIL",
+            "password=pre{FAKE_BRACE_VAL}",
+            "password=pre]FAKE_BRACKET_VAL",
+            "token = {a:FAKESEC000037TAIL}",
+            "password={a=FAKESEC000059TAIL}",
+            'secret:{"inner":"FAKESEC000014TAIL"}',
+            'log: {"user\'s password": "FAKE_APOS_1"} end',
             "Bearer abc.def.ghi",
             "ghp_" + "a" * 36,
             "admin@example.com",
             "-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----",
         ]
+        leaked_markers = [
+            "fake-main-baseline-secret",
+            "FAKE_EQ_VAL",
+            "FAKESEC000090TAIL",
+            "FAKE_BRACE_VAL",
+            "FAKE_BRACKET_VAL",
+            "FAKESEC000037TAIL",
+            "FAKESEC000059TAIL",
+            "FAKESEC000014TAIL",
+            "FAKE_APOS_1",
+        ]
         for text in text_cases:
             with self.subTest(kind="text", text=text):
                 cleaned = redact_text(text)
                 self.assertIn("[REDACTED]", cleaned)
-                self.assertNotIn("fake-main-baseline-secret", cleaned)
+                for marker in leaked_markers:
+                    self.assertNotIn(marker, cleaned)
                 if text.startswith(("ghp_", "Bearer ")):
                     self.assertEqual(cleaned, "[REDACTED]")
                 if "@" in text:
@@ -818,16 +881,42 @@ class HypothesisDifferentialTests(unittest.TestCase):
                 "DB_PASSWORD",
                 "accessToken",
                 "userpasswordhash",
+                "user's password",
+                'user"password',
             ]
         ),
         sep=st.sampled_from(["=", ":", " = ", ": "]),
-        quoting=st.sampled_from(["double", "single", "escaped", "braced", "unquoted"]),
+        quoting=st.sampled_from(
+            [
+                "double",
+                "single",
+                "escaped",
+                "braced",
+                "braced_colon",
+                "braced_equals",
+                "braced_json",
+                "unquoted",
+            ]
+        ),
         suffix=st.sampled_from(["", " end", " trailing"]),
-        secret=st.just("FAKESECRETVALUE"),
+        secret=st.sampled_from(
+            [
+                "FAKESECRETVALUE",
+                "abc=FAKE_EQ_VAL",
+                "pre:FAKESEC000090TAIL",
+                "pre{FAKE_BRACE_VAL}",
+                "pre]FAKE_BRACKET_VAL",
+                "abc==",
+            ]
+        ),
     )
     def test_main_hidden_secrets_stay_hidden(
         self, prefix, key, sep, quoting, suffix, secret
     ):
+        if quoting in {"double", "escaped"} and '"' in key:
+            quoting = "single" if "'" not in key else "unquoted"
+        elif quoting == "single" and "'" in key:
+            quoting = "double" if '"' not in key else "unquoted"
         if quoting == "double":
             body = f'{{"{key}"{sep}"{secret}"}}'
         elif quoting == "single":
@@ -836,6 +925,12 @@ class HypothesisDifferentialTests(unittest.TestCase):
             body = f'{{\\"{key}\\"{sep}\\"{secret}\\"}}'
         elif quoting == "braced":
             body = f"{key}={{{secret}}}"
+        elif quoting == "braced_colon":
+            body = f"{key}={{a:{secret}}}"
+        elif quoting == "braced_equals":
+            body = f"{key}={{a={secret}}}"
+        elif quoting == "braced_json":
+            body = f'{key}:{{"inner":"{secret}"}}'
         else:
             body = f"{key}{sep}{secret}"
         text = f"{prefix}{body}{suffix}"
