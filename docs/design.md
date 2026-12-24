@@ -38,6 +38,8 @@ Pinning detects observed definition changes. It cannot establish that approved p
 
 Redaction happens after the upstream has executed. It cannot undo side effects or prevent upstream exfiltration. Output-based prompt injection is not classified. An approved tool that returns malicious instructions without recognizable secrets may still influence an agent.
 
+Known redaction limit: JSON that has been escaped twice in a log line is not reliably scanned. After the first unescape the payload is still escaped JSON text, so secret assignments inside that double-escaped form can remain visible. This gateway is a change-control boundary, not a comprehensive DLP system.
+
 ## Audit guarantees
 
 The application appends JSONL records containing sequence numbers, timestamps, a previous-record hash, and a SHA-256 hash of the current record. Ordinary edits, middle deletion, reordering, and corruption are detectable. Writes are flushed and synced; on failure the current audit instance remains unusable, and calls fail closed.
