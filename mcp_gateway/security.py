@@ -1,6 +1,7 @@
 """Deterministic pins, bounded schema validation, and response redaction."""
 
 import base64
+import bisect
 import functools
 import hashlib
 import json
@@ -56,7 +57,10 @@ _MAIN_BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
 _MAIN_ASSIGNMENT = re.compile(
     r"""(?i)\b(?:password|passwd|secret|token|api[_-]?key|authorization)\b["']?\s*[:=]\s*(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+)"""
 )
-_MAIN_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_MAIN_EMAIL = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"(?![A-Za-z0-9._%+-])"
+)
 _SECRET_WORDS = (
     "password",
     "passwd",
@@ -109,7 +113,10 @@ TOKEN_PATTERNS = [
         re.DOTALL,
     ),
     re.compile(r"\bASIA[A-Z0-9]{16}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\."
+        r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"
+    ),
     re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bwhsec_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{10,}\b"),
@@ -133,12 +140,12 @@ VALUE_PATTERNS = [
 ]
 _AUTH_LINE = re.compile(
     r'(?<![A-Za-z0-9_-])(?P<key_quote>["\']?)(?P<key>authorization)(?P=key_quote)'
-    r"(?P<sep>\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\r\n])*'|[^\r\n]+)",
+    r"(?P<sep>\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)",
     re.IGNORECASE,
 )
 _COOKIE_LINE = re.compile(
     r'(?<![A-Za-z0-9_-])(?P<key_quote>["\']?)(?P<key>set-cookie|cookie)(?P=key_quote)'
-    r"(?P<sep>\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\r\n])*'|[^\r\n]+)",
+    r"(?P<sep>\s*[:=]\s*)(?P<value>\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)",
     re.IGNORECASE,
 )
 _ESCAPED_ASSIGNMENT = re.compile(
@@ -246,8 +253,91 @@ def _apply_literals(text: str, literals=()) -> str:
 
 
 def _json_safe_document(text: str) -> bool:
-    stripped = text.lstrip()
-    return bool(stripped) and stripped[0] in "{["
+    try:
+        json.loads(text)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        return False
+    return True
+
+
+def _scan_json_key_and_value_spans(
+    text: str,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    keys: list[tuple[int, int]] = []
+    values: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    stack: list[str] = []
+    expect_key = False
+    while i < n:
+        char = text[i]
+        if char in " \t\r\n":
+            i += 1
+            continue
+        if char in "{}[]:,":
+            if char == "{":
+                stack.append("{")
+                expect_key = True
+            elif char == "[":
+                stack.append("[")
+                expect_key = False
+            elif char == "}":
+                if stack and stack[-1] == "{":
+                    stack.pop()
+                expect_key = bool(stack) and stack[-1] == "{"
+            elif char == "]":
+                if stack and stack[-1] == "[":
+                    stack.pop()
+                expect_key = bool(stack) and stack[-1] == "{"
+            elif char == ":":
+                expect_key = False
+            else:
+                expect_key = bool(stack) and stack[-1] == "{"
+            i += 1
+            continue
+        if char == '"':
+            end = _json_string_end(text, i)
+            if end is None:
+                i += 1
+                continue
+            if expect_key and stack and stack[-1] == "{":
+                keys.append((i, end))
+            else:
+                values.append((i, end))
+            i = end
+            continue
+        i += 1
+        while i < n and text[i] not in ' \t\r\n"{}[]:,':
+            i += 1
+    return keys, values
+
+
+def _json_string_end(text: str, start: int) -> int | None:
+    i = start + 1
+    while True:
+        quote_at = text.find('"', i)
+        if quote_at < 0:
+            return None
+        slashes = 0
+        cursor = quote_at - 1
+        while cursor > start and text[cursor] == "\\":
+            slashes += 1
+            cursor -= 1
+        if slashes % 2 == 0:
+            return quote_at + 1
+        i = quote_at + 1
+
+
+def _span_containing(
+    spans: list[tuple[int, int]], index: int
+) -> tuple[int, int] | None:
+    position = bisect.bisect_right(spans, (index, float("inf")))
+    if position == 0:
+        return None
+    start, end = spans[position - 1]
+    if start <= index < end:
+        return start, end
+    return None
 
 
 def _redact_main_pem(text: str) -> str:
@@ -311,6 +401,10 @@ def _apply_main_pass(text: str) -> str:
 
 def _apply_main_assignments(text: str) -> str:
     json_safe = _json_safe_document(text)
+    key_spans: list[tuple[int, int]] = []
+    value_spans: list[tuple[int, int]] = []
+    if json_safe:
+        key_spans, value_spans = _scan_json_key_and_value_spans(text)
     parts: list[str] = []
     pos = 0
     while True:
@@ -318,7 +412,22 @@ def _apply_main_assignments(text: str) -> str:
         if match is None:
             parts.append(text[pos:])
             break
-        replacement, end = _main_assignment_span(match, text, json_safe)
+        real_json_key = (
+            json_safe and _span_containing(key_spans, match.start()) is not None
+        )
+        value_span = _span_containing(value_spans, match.start()) if json_safe else None
+        if json_safe and not real_json_key and value_span is not None:
+            start, end = value_span
+            if start < pos:
+                start = match.start()
+                replacement, end = "[REDACTED]", match.end()
+            else:
+                replacement = '"[REDACTED]"'
+            parts.append(text[pos:start])
+            parts.append(replacement)
+            pos = end
+            continue
+        replacement, end = _main_assignment_span(match, text, json_safe, real_json_key)
         start = match.start()
         if (
             json_safe
@@ -340,15 +449,19 @@ def _apply_main_assignments(text: str) -> str:
 
 
 def _main_assignment_span(
-    match: re.Match[str], text: str, json_safe: bool
+    match: re.Match[str], text: str, json_safe: bool, real_json_key: bool = False
 ) -> tuple[str, int]:
     value = match.group("value")
     matched = match.group(0)
-    if "authorization" in matched.casefold():
+    if "authorization" in matched.casefold() and (not json_safe or real_json_key):
         return matched, match.end()
     if not json_safe:
+        if value[:1] in "\"'":
+            parsed = _parse_quoted(text, match.start("value"), value[0])
+            if parsed is not None:
+                return "[REDACTED]", parsed[0]
         return "[REDACTED]", match.end()
-    if value[:1] in "{[":
+    if value[:1] in "{[" and real_json_key:
         return matched, match.end()
     prefix = matched[: match.start("value") - match.start()]
     if value[:1] in "\"'":
@@ -453,6 +566,8 @@ def _json_value_end(text: str, start: int) -> int | None:
 
 def _redact_json_spans(text: str, depth: int = 0) -> str:
     if "{" not in text and "[" not in text:
+        return text
+    if ":" not in text and not text.lstrip().startswith("["):
         return text
     spans: list[tuple[int, int, str]] = []
     i = 0

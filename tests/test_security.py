@@ -988,6 +988,46 @@ class SecurityTests(unittest.TestCase):
         self.assertNotIn("FAKE_BULK_SECRET_0", cleaned)
         self.assertNotIn("FAKE_BULK_SECRET_89999", cleaned)
 
+    def test_dashed_eyj_repeats_are_linear_time(self):
+        text = "-eyJaaaaaaaa" * 80_000
+        self.assertEqual(len(text), 960_000)
+        self.assert_redact_text_completes_quickly(text, limit=2.0)
+
+    def test_non_json_brace_prefixed_assignments_are_redacted(self):
+        cases = [
+            ('{"a":1,"api_key: {"v":"FSEC000198Z"} foo=bar', "FSEC000198Z"),
+            ("['token':pre=FSEC000000Z,", "FSEC000000Z"),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, secret)
+
+    def test_json_string_values_with_assignments_are_redacted_and_stay_json(self):
+        cases = [
+            '{"m":"x password={FAKE} y"}',
+            '{"m":"x authorization=FAKE y"}',
+            '{"m":"x authorization: {FAKE} y"}',
+            '{"m":"x authorization: Bearer FAKE y"}',
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                cleaned = redact_text(text)
+                self.assertNotIn("FAKE", cleaned)
+                self.assertIn("[REDACTED]", cleaned)
+                parsed = json.loads(cleaned)
+                self.assertIsInstance(parsed, dict)
+                self.assertNotIn("FAKE", json.dumps(parsed))
+
+    def test_single_quoted_auth_and_cookie_values_may_contain_r(self):
+        cases = [
+            ("Authorization: 'Bearer secret_r_val' trailing", "secret_r_val"),
+            ("Cookie: 'session=abc_r_123' trailing", "abc_r_123"),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                cleaned = self.assert_secret_redacted(text, secret)
+                self.assertIn("trailing", cleaned)
+
     def test_external_schema_refs_block(self):
         for ref in ("https://example.com/schema", "file:///etc/passwd"):
             with self.subTest(ref=ref), self.assertRaises(GuardError):
@@ -1074,6 +1114,88 @@ class HypothesisDifferentialTests(unittest.TestCase):
                 our_clean,
                 f"main hid {secret!r} in {text!r} but current redaction left it exposed",
             )
+
+    @settings(derandomize=True, max_examples=80, deadline=None, database=None)
+    @given(
+        opener=st.sampled_from(["{", "["]),
+        quote=st.sampled_from(["'", '"', ""]),
+        key=st.sampled_from(
+            ["password", "token", "api_key", "authorization", "secret"]
+        ),
+        sep=st.sampled_from(["=", ":", ": ", "= "]),
+        secret=st.sampled_from(
+            ["FSEC000198Z", "FSEC000000Z", "FAKESECRETVALUE", "pre=FSEC000000Z"]
+        ),
+        trailer=st.sampled_from(["", " foo=bar", ",", " trailing"]),
+        broken=st.sampled_from(
+            [
+                "{inner}",
+                '"v":"{secret}"',
+                "1,{key_assign}",
+                "'{key}':{secret}",
+            ]
+        ),
+    )
+    def test_malformed_brace_prefixed_text_keeps_main_secrets_hidden(
+        self, opener, quote, key, sep, secret, trailer, broken
+    ):
+        assignment = f"{quote}{key}{quote}{sep}{secret}"
+        fragment = broken.format(
+            inner=secret, secret=secret, key=key, key_assign=assignment
+        )
+        text = f"{opener}{fragment} {assignment}{trailer}"
+        try:
+            json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        else:
+            return
+        main_clean = _main_redact_text(text)
+        our_clean = redact_text(text)
+        if secret not in main_clean:
+            self.assertNotIn(
+                secret,
+                our_clean,
+                f"main hid {secret!r} in {text!r} but current redaction left it exposed",
+            )
+
+    @settings(derandomize=True, max_examples=80, deadline=None, database=None)
+    @given(
+        kind=st.sampled_from(["object", "array", "nested"]),
+        field=st.sampled_from(["m", "msg", "note"]),
+        assignment=st.sampled_from(
+            [
+                "x password={FAKE} y",
+                "x password=FAKE y",
+                "x authorization=FAKE y",
+                "x authorization: {FAKE} y",
+                "x authorization: Bearer FAKE y",
+                "token=FAKE",
+            ]
+        ),
+    )
+    def test_json_string_assignments_keep_main_secrets_hidden(
+        self, kind, field, assignment
+    ):
+        if kind == "object":
+            payload: dict[str, object] | list[object] = {field: assignment}
+        elif kind == "array":
+            payload = [{field: assignment}]
+        else:
+            payload = {"n": 1, field: assignment}
+        text = json.dumps(payload)
+        parsed = json.loads(text)
+        self.assertIsInstance(parsed, (dict, list))
+        main_clean = _main_redact_text(text)
+        our_clean = redact_text(text)
+        if "FAKE" not in main_clean:
+            self.assertNotIn(
+                "FAKE",
+                our_clean,
+                f"main hid FAKE in {text!r} but current redaction left it exposed",
+            )
+        cleaned_parsed = json.loads(our_clean)
+        self.assertIsInstance(cleaned_parsed, (dict, list))
 
 
 class StateTests(unittest.TestCase):
