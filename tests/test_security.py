@@ -509,6 +509,9 @@ class SecurityTests(unittest.TestCase):
             "braced_colon": self._repeat_to_size("token={a:"),
             "quoted_apos_key": self._repeat_to_size('"user\'s password": "'),
             "quoted_dq_key": self._repeat_to_size("'user\"password': '"),
+            "backslash_1mb": ('"' + ("\\" * 1_000_000))[:1_000_000],
+            "unclosed_braced_password": self._repeat_to_size('"password={ "'),
+            "dashed_eyj": self._repeat_to_size('"-eyJaaaaaaaa"'),
         }
         for name, text in cases.items():
             with self.subTest(pattern=name, length=len(text)):
@@ -829,6 +832,14 @@ class SecurityTests(unittest.TestCase):
             "password={a=FAKESEC000059TAIL}",
             'secret:{"inner":"FAKESEC000014TAIL"}',
             'log: {"user\'s password": "FAKE_APOS_1"} end',
+            "docker run --password=FAKE img",
+            "credentials:\n  password: FAKE",
+            "X-Vault-Token: Bearer FAKE",
+            'Get "https://h/x?api_key=FAKE&a=1": dial tcp',
+            "{b'password': b'FAKE'}",
+            '{"a":"token=FAKE","a":1}',
+            "Bearer eyJhbGciOiJkaXIifQ.abc.def.ghi.jkl",
+            "a" * 150 + "-password=FAKE",
             "Bearer abc.def.ghi",
             "ghp_" + "a" * 36,
             "admin@example.com",
@@ -844,6 +855,9 @@ class SecurityTests(unittest.TestCase):
             "FAKESEC000059TAIL",
             "FAKESEC000014TAIL",
             "FAKE_APOS_1",
+            "FAKE",
+            "FAKEKEYBODY",
+            "ghi.jkl",
         ]
         for text in text_cases:
             with self.subTest(kind="text", text=text):
@@ -855,6 +869,124 @@ class SecurityTests(unittest.TestCase):
                     self.assertEqual(cleaned, "[REDACTED]")
                 if "@" in text:
                     self.assertNotIn(text, cleaned)
+
+    def test_main_hidden_assignment_and_json_leaks_stay_hidden(self):
+        cases = [
+            ("docker run --password=FAKE img", "FAKE"),
+            ("credentials:\n  password: FAKE", "FAKE"),
+            ("X-Vault-Token: Bearer FAKE", "FAKE"),
+            ('Get "https://h/x?api_key=FAKE&a=1": dial tcp', "FAKE"),
+            ("{b'password': b'FAKE'}", "FAKE"),
+            ('{"a":"token=FAKE","a":1}', "FAKE"),
+            ("Bearer eyJhbGciOiJkaXIifQ.abc.def.ghi.jkl", "ghi.jkl"),
+            ("a" * 150 + "-password=FAKE", "FAKE"),
+            ("a" * 150 + "_password=FAKE", "FAKE"),
+            ('{"' + "a" * 150 + '_password": "FAKE"}', "FAKE"),
+            (
+                '["-----BEGIN PRIVATE KEY-----", "FAKEKEYBODY", "-----END PRIVATE KEY-----"]',
+                "FAKEKEYBODY",
+            ),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text[:80]):
+                cleaned = redact_text(text)
+                self.assertNotIn(secret, cleaned)
+                self.assertIn("[REDACTED]", cleaned)
+
+        long_key = "a" * 150 + "_password"
+        self.assertEqual(redact({long_key: "FAKE"})[long_key], "[REDACTED]")
+        pem_list = [
+            "-----BEGIN PRIVATE KEY-----",
+            "FAKEKEYBODY",
+            "-----END PRIVATE KEY-----",
+        ]
+        cleaned_list = redact(pem_list)
+        self.assertNotIn("FAKEKEYBODY", json.dumps(cleaned_list))
+
+    def test_secret_env_number_and_json_literals_are_redacted(self):
+        self.assert_secret_redacted("leaked 12345 trailer", "12345", [12345])
+        self.assertEqual(
+            redact({"msg": "value 12345"}, [12345])["msg"].count("12345"),
+            0,
+        )
+        json_secret = '{"k":"v"}'
+        self.assert_secret_redacted(
+            f"leaked {json_secret} trailer", json_secret, [json_secret]
+        )
+        self.assertEqual(redact_text(json_secret, [json_secret]), "[REDACTED]")
+        structured = redact({"msg": f"x {json_secret} y"}, [json_secret])
+        self.assertNotIn(json_secret, structured["msg"])
+        object_secret = {"k": "v"}
+        cleaned = redact_text('prefix {"k":"v"} suffix', [object_secret])
+        self.assertNotIn('{"k":"v"}', cleaned)
+        self.assertNotIn('{"k": "v"}', cleaned)
+
+    def test_dsn_token_boundaries_and_numeric_cached_tokens_are_preserved(self):
+        preserved = [
+            "recordsNext=1",
+            "ads_network=foo",
+            '{"recordsNext": 1}',
+            '{"ads_network": "x"}',
+            "cached_tokens=12",
+            "reasoning_tokens=3",
+            '{"cached_tokens": 12, "reasoning_tokens": 3}',
+        ]
+        for text in preserved:
+            with self.subTest(text=text):
+                self.assertEqual(redact_text(text), text)
+        self.assertEqual(
+            redact(
+                {
+                    "recordsNext": 1,
+                    "ads_network": "x",
+                    "cached_tokens": 12,
+                    "reasoning_tokens": 3,
+                }
+            ),
+            {
+                "recordsNext": 1,
+                "ads_network": "x",
+                "cached_tokens": 12,
+                "reasoning_tokens": 3,
+            },
+        )
+        self.assert_secret_redacted("dsn=FAKE_DSN_VALUE", "FAKE_DSN_VALUE")
+        self.assert_secret_redacted('{"dsn": "FAKE_DSN_VALUE"}', "FAKE_DSN_VALUE")
+        self.assertEqual(redact({"dsn": "FAKE_DSN_VALUE"})["dsn"], "[REDACTED]")
+        self.assert_secret_redacted(
+            "cached_tokens=FAKE_TOKEN_VALUE", "FAKE_TOKEN_VALUE"
+        )
+        self.assertEqual(
+            redact({"cached_tokens": "FAKE_TOKEN_VALUE"})["cached_tokens"],
+            "[REDACTED]",
+        )
+
+    def test_duplicate_json_keys_and_nested_secret_values_are_redacted(self):
+        text = '{"a":"token=FAKE_DUP","a":1,"password":"FAKE_PW","items":["keep"]}'
+        cleaned = redact_text(text)
+        self.assertNotIn("FAKE_DUP", cleaned)
+        self.assertNotIn("FAKE_PW", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+        nested = {
+            "outer": {"password": "FAKE_NESTED"},
+            "rows": [{"token": "FAKE_ROW"}, "visible"],
+        }
+        clean = redact(nested)
+        self.assertEqual(clean["outer"]["password"], "[REDACTED]")
+        self.assertEqual(clean["rows"][0]["token"], "[REDACTED]")
+        self.assertEqual(clean["rows"][1], "visible")
+
+    def test_backslash_and_json_value_volume_are_linear_time(self):
+        self.assert_redact_text_completes_quickly('"' + "\\" * 1000, limit=0.5)
+        payload = {f"password_{i}": f"FAKE_BULK_SECRET_{i}" for i in range(90_000)}
+        text = json.dumps(payload)
+        start = time.perf_counter()
+        cleaned = redact_text(text)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"90,000-value JSON took {elapsed:.3f}s")
+        self.assertNotIn("FAKE_BULK_SECRET_0", cleaned)
+        self.assertNotIn("FAKE_BULK_SECRET_89999", cleaned)
 
     def test_external_schema_refs_block(self):
         for ref in ("https://example.com/schema", "file:///etc/passwd"):
