@@ -468,6 +468,15 @@ class SecurityTests(unittest.TestCase):
             "email": self._repeat_to_size("user.name+"),
             "quoted": self._repeat_to_size('"password": "'),
             "equals": self._repeat_to_size("password="),
+            "bearer_unbounded": ("Bearer " + ("x" * 1_000_000))[:1_000_000],
+            "authorization_unbounded": ("Authorization: Bearer " + ("x" * 1_000_000))[
+                :1_000_000
+            ],
+            "cookie_unbounded": ("Cookie: session=" + ("x" * 1_000_000))[:1_000_000],
+            "set_cookie_unbounded": ("Set-Cookie: session=" + ("x" * 1_000_000))[
+                :1_000_000
+            ],
+            "url_unbounded": ("postgres://user:pass@" + ("h" * 1_000_000))[:1_000_000],
         }
         for name, text in cases.items():
             with self.subTest(pattern=name, length=len(text)):
@@ -565,6 +574,175 @@ class SecurityTests(unittest.TestCase):
             json.loads(nested_clean),
             {"password": "[REDACTED]", "ok": True},
         )
+
+    def test_plural_and_embedded_secret_keys_are_redacted(self):
+        fake = "fake-secret-value-456"
+        keys = [
+            "passwords",
+            "tokens",
+            "secrets",
+            "credentials",
+            "api_keys",
+            "apiKeys",
+            "password1",
+            "userpasswordhash",
+            "secretsmanager",
+        ]
+        structured: dict[str, object] = {key: fake for key in keys}
+        structured["ok"] = True
+        clean = redact(structured)
+        self.assertEqual(clean["ok"], True)
+        for key in keys:
+            with self.subTest(kind="dict", key=key):
+                self.assertEqual(clean[key], "[REDACTED]")
+            with self.subTest(kind="assign", key=key):
+                self.assert_secret_redacted(f"{key}={fake}", fake)
+            with self.subTest(kind="json", key=key):
+                text = json.dumps({key: fake, "ok": True})
+                cleaned = redact_text(text)
+                parsed = json.loads(cleaned)
+                self.assertEqual(parsed[key], "[REDACTED]")
+                self.assertEqual(parsed["ok"], True)
+                self.assertNotIn(fake, cleaned)
+
+    def test_unbounded_auth_and_cookie_values_do_not_leak_tails(self):
+        cases = [
+            "Bearer " + ("x" * 3_000),
+            "Authorization: Bearer " + ("x" * 3_000),
+            "Cookie: session=" + ("x" * 5_000),
+            "Set-Cookie: session=" + ("x" * 5_000),
+        ]
+        for text in cases:
+            with self.subTest(prefix=text[:24], length=len(text)):
+                cleaned = redact_text(text)
+                self.assertNotIn("x" * 16, cleaned)
+                self.assertIn("[REDACTED]", cleaned)
+
+    def test_json_structures_remain_valid_after_redaction(self):
+        cases = [
+            ('{"secret": ["a","b"]}', {"secret": "[REDACTED]"}),
+            ('{"token": {"v": "x"}}', {"token": "[REDACTED]"}),
+            ('{"password": null}', {"password": "[REDACTED]"}),
+            ('{"password": 123456}', {"password": "[REDACTED]"}),
+            (
+                '{"url": "postgres://user:pass@host/db", "ok": true}',
+                {"url": "[REDACTED]", "ok": True},
+            ),
+            ('{"token_count": 512, "ok": true}', {"token_count": 512, "ok": True}),
+            (
+                '{"token_count": "fake-secret-value", "ok": true}',
+                {"token_count": "[REDACTED]", "ok": True},
+            ),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                cleaned = redact_text(text)
+                parsed = json.loads(cleaned)
+                if expected.get("url") == "[REDACTED]":
+                    self.assertNotIn("user:pass", cleaned)
+                    self.assertEqual(parsed["ok"], True)
+                    self.assertIn("[REDACTED]", parsed["url"])
+                else:
+                    self.assertEqual(parsed, expected)
+                if "b" in text and "secret" in text:
+                    self.assertNotIn('"b"', cleaned)
+                if '"x"' in text:
+                    self.assertNotIn('"x"', cleaned)
+                if "123456" in text:
+                    self.assertNotIn("123456", cleaned)
+                if "fake-secret-value" in text:
+                    self.assertNotIn("fake-secret-value", cleaned)
+
+        nested = {
+            "payload": (
+                '{"accessToken": "fake-nested-secret", "password": "fake-pw", '
+                '"token_count": 512}'
+            )
+        }
+        cleaned = redact_text(json.dumps(nested))
+        parsed = json.loads(cleaned)
+        inner = json.loads(parsed["payload"])
+        self.assertEqual(inner["accessToken"], "[REDACTED]")
+        self.assertEqual(inner["password"], "[REDACTED]")
+        self.assertEqual(inner["token_count"], 512)
+        self.assertNotIn("fake-nested-secret", cleaned)
+        self.assertNotIn("fake-pw", cleaned)
+
+        structured = redact(
+            {
+                "secret": ["a", "b"],
+                "token": {"v": "x"},
+                "password": None,
+                "token_count": 512,
+                "maxTokens": 16,
+            }
+        )
+        self.assertEqual(structured["secret"], "[REDACTED]")
+        self.assertEqual(structured["token"], "[REDACTED]")
+        self.assertEqual(structured["password"], "[REDACTED]")
+        self.assertEqual(structured["token_count"], 512)
+        self.assertEqual(structured["maxTokens"], 16)
+
+    def test_additional_slack_token_families_are_redacted(self):
+        cases = [
+            "xoxa-1-FAKEADMINTOKENVALUE1234567890",
+            "xoxr-1-FAKEREFRESHTOKENVALUE12345678",
+            "xoxs-1-FAKESESSIONTOKENVALUE12345678",
+        ]
+        for value in cases:
+            with self.subTest(value=value):
+                self.assertEqual(redact_text(value), "[REDACTED]")
+
+    def test_main_baseline_secrets_remain_redacted(self):
+        """Permanent regression: secrets that main already redacts stay redacted."""
+        structured_keys = [
+            "password",
+            "passwords",
+            "passwd",
+            "secret",
+            "secrets",
+            "token",
+            "tokens",
+            "api_key",
+            "api-key",
+            "apikey",
+            "apiKeys",
+            "api_keys",
+            "authorization",
+            "private_key",
+            "private-key",
+            "password1",
+            "userpasswordhash",
+            "secretsmanager",
+            "accessToken",
+        ]
+        fake = "fake-main-baseline-secret"
+        clean = redact({key: fake for key in structured_keys})
+        for key in structured_keys:
+            with self.subTest(kind="structured", key=key):
+                self.assertEqual(clean[key], "[REDACTED]")
+
+        text_cases = [
+            "password=fake-main-baseline-secret",
+            "passwd=fake-main-baseline-secret",
+            "secret=fake-main-baseline-secret",
+            "token=fake-main-baseline-secret",
+            "api_key=fake-main-baseline-secret",
+            "authorization=fake-main-baseline-secret",
+            "Bearer abc.def.ghi",
+            "ghp_" + "a" * 36,
+            "admin@example.com",
+            "-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----",
+        ]
+        for text in text_cases:
+            with self.subTest(kind="text", text=text):
+                cleaned = redact_text(text)
+                self.assertIn("[REDACTED]", cleaned)
+                self.assertNotIn("fake-main-baseline-secret", cleaned)
+                if text.startswith(("ghp_", "Bearer ")):
+                    self.assertEqual(cleaned, "[REDACTED]")
+                if "@" in text:
+                    self.assertNotIn(text, cleaned)
 
     def test_external_schema_refs_block(self):
         for ref in ("https://example.com/schema", "file:///etc/passwd"):

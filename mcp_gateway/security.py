@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import itertools
 import json
 import re
 from typing import Any
@@ -43,45 +42,46 @@ def validate_schema(schema):
     walk(schema)
 
 
-_SECRET_WORDS = frozenset(
+_MAX_JSON_DEPTH = 8
+_SECRET_WORDS = (
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "authorization",
+    "privatekey",
+    "private_key",
+    "cookie",
+    "setcookie",
+    "set-cookie",
+    "sessionid",
+    "session_id",
+    "credential",
+    "dsn",
+    "jwt",
+)
+_HARMLESS_COUNT_KEYS = frozenset(
     {
-        "password",
-        "passwd",
-        "pwd",
-        "passphrase",
-        "secret",
-        "token",
-        "apikey",
-        "authorization",
-        "privatekey",
-        "cookie",
-        "sessionid",
-        "credential",
-        "dsn",
-        "jwt",
+        "tokencount",
+        "maxtokens",
+        "mintokens",
+        "prompttokens",
+        "completiontokens",
+        "totaltokens",
+        "inputtokens",
+        "outputtokens",
+        "tokenlimit",
     }
 )
-_HARMLESS_KEYS = frozenset(
-    {
-        "token_count",
-        "max_tokens",
-        "min_tokens",
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "input_tokens",
-        "output_tokens",
-        "token_limit",
-        "token_length",
-        "token_type",
-        "tokens",
-    }
-)
-_HARMLESS_COMPACT = frozenset(name.replace("_", "") for name in _HARMLESS_KEYS)
+_NUMERIC_LITERAL = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?\Z")
 _DQ_VALUE = r'"(?:\\.|[^"\\\r\n])*"'
 _SQ_VALUE = r"'(?:\\.|[^'\\\r\n])*'"
 _QUOTED_VALUE = rf"(?:{_DQ_VALUE}|{_SQ_VALUE})"
-_ASSIGNMENT_VALUE = rf"(?:{_QUOTED_VALUE}|[^\s,;}}{{]+)"
+_ASSIGNMENT_VALUE = rf"(?:{_QUOTED_VALUE}|[^\s,;}}{{\]]+)"
 TOKEN_PATTERNS = [
     re.compile(
         r"-----BEGIN PGP PRIVATE KEY BLOCK-----.*?"
@@ -100,8 +100,8 @@ TOKEN_PATTERNS = [
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bwhsec_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\b(?:xox[bpe]|xapp)-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]{1,512}"),
+    re.compile(r"\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bpypi-[A-Za-z0-9._-]{16,}\b"),
@@ -112,9 +112,9 @@ TOKEN_PATTERNS = [
 VALUE_PATTERNS = [
     re.compile(
         r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://"
-        r"[^\s/?#:@]{0,256}:[^\s/?#@]{0,256}@[^\s]{1,2048}"
+        r"[^\s/?#:@]*:[^\s/?#@]*@[^\s\"',;<>\]})]+"
     ),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{1,2048}=*", re.IGNORECASE),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE),
     re.compile(
         r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}"
         r"@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}(?![A-Za-z0-9-])"
@@ -123,15 +123,13 @@ VALUE_PATTERNS = [
 _AUTH_ASSIGNMENT = re.compile(
     r'(?<![A-Za-z0-9_-])(?P<key_quote>["\']?)(?P<key>authorization)(?P=key_quote)'
     r"(?P<sep>\s*[:=]\s*)"
-    rf"(?P<value>{_QUOTED_VALUE}|"
-    r"(?:basic|token|apikey|bearer|digest)\s+[^\s,;]{1,2048}|"
-    r"[^\s,;}{]{1,2048})",
+    rf"(?P<value>{_QUOTED_VALUE}|[^\r\n]+)",
     re.IGNORECASE,
 )
 _COOKIE_ASSIGNMENT = re.compile(
     r'(?<![A-Za-z0-9_-])(?P<key_quote>["\']?)(?P<key>set-cookie|cookie)(?P=key_quote)'
     r"(?P<sep>\s*[:=]\s*)"
-    rf"(?P<value>{_QUOTED_VALUE}|[^\r\n]{{1,4096}})",
+    rf"(?P<value>{_QUOTED_VALUE}|[^\r\n]+)",
     re.IGNORECASE,
 )
 _KEY_ASSIGNMENT = re.compile(
@@ -141,52 +139,64 @@ _KEY_ASSIGNMENT = re.compile(
 )
 
 
-def _key_tokens(key: str) -> list[str]:
-    tokens: list[str] = []
-    buf: list[str] = []
-    for index, char in enumerate(key):
-        if not char.isalnum():
-            if buf:
-                tokens.append("".join(buf).casefold())
-                buf = []
-            continue
-        if buf and char.isupper():
-            nxt = key[index + 1] if index + 1 < len(key) else ""
-            if buf[-1].islower() or (buf[-1].isupper() and nxt.islower()):
-                tokens.append("".join(buf).casefold())
-                buf = [char]
-                continue
-        buf.append(char)
-    if buf:
-        tokens.append("".join(buf).casefold())
-    return tokens
+def _compact_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", key.casefold())
 
 
-def is_secret_key(key: str) -> bool:
-    tokens = _key_tokens(key)
-    if not tokens:
-        return False
-    normalized = "_".join(tokens)
-    compact = "".join(tokens)
-    if normalized in _HARMLESS_KEYS or compact in _HARMLESS_COMPACT:
-        return False
-    if any(token in _SECRET_WORDS for token in tokens):
-        return True
-    if any(left + right in _SECRET_WORDS for left, right in itertools.pairwise(tokens)):
-        return True
-    return any(compact == word or compact.endswith(word) for word in _SECRET_WORDS)
+def is_harmless_count_key(key: str) -> bool:
+    return _compact_key(key) in _HARMLESS_COUNT_KEYS
+
+
+def key_contains_secret_word(key: str) -> bool:
+    folded = key.casefold()
+    compact = _compact_key(key)
+    return any(
+        word in folded or _compact_key(word) in compact for word in _SECRET_WORDS
+    )
+
+
+def _is_numeric_value(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_numeric_literal(value: str) -> bool:
+    return _NUMERIC_LITERAL.fullmatch(value.strip()) is not None
+
+
+def is_secret_key(key: str, value: Any = None, *, check_value: bool = False) -> bool:
+    if is_harmless_count_key(key):
+        if not check_value:
+            return False
+        if isinstance(value, str):
+            return not _is_numeric_literal(value)
+        return not _is_numeric_value(value)
+    return key_contains_secret_word(key)
+
+
+def _json_container(text: str) -> Any:
+    candidate = text.strip()
+    if not candidate or candidate[0] not in "{[":
+        return None
+    try:
+        value = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return value if isinstance(value, (dict, list)) else None
 
 
 def _redact_assignment(match: re.Match[str]) -> str:
     key = match.group("key")
-    if not is_secret_key(key):
+    value = match.group("value")
+    raw_value = value[1:-1] if value[:1] in "\"'" and len(value) >= 2 else value
+    if not is_secret_key(key, raw_value, check_value=True):
         return match.group(0)
     key_quote = match.group("key_quote")
-    value = match.group("value")
     if key_quote:
         if value[:1] in "\"'":
-            quote = value[0]
-            redacted_value = f"{quote}[REDACTED]{quote}"
+            quote_char = value[0]
+            redacted_value = f"{quote_char}[REDACTED]{quote_char}"
+        elif key_quote == '"':
+            redacted_value = '"[REDACTED]"'
         else:
             redacted_value = "[REDACTED]"
         return f"{key_quote}{key}{key_quote}{match.group('sep')}{redacted_value}"
@@ -211,7 +221,7 @@ def _literal_variants(secret: str) -> set[str]:
     return variants
 
 
-def redact_text(text, literals=()) -> str:
+def _redact_plain_text(text: str, literals=()) -> str:
     variants: list[str] = []
     seen: set[str] = set()
     for secret in literals:
@@ -233,17 +243,32 @@ def redact_text(text, literals=()) -> str:
     return text
 
 
-def redact(value, literals=()) -> Any:
+def redact_text(text, literals=(), depth=0) -> str:
+    if depth < _MAX_JSON_DEPTH:
+        parsed = _json_container(text)
+        if parsed is not None:
+            return json.dumps(redact(parsed, literals, depth + 1))
+    return _redact_plain_text(text, literals)
+
+
+def redact(value, literals=(), depth=0) -> Any:
     if isinstance(value, str):
-        return redact_text(value, literals)
+        if depth < _MAX_JSON_DEPTH:
+            parsed = _json_container(value)
+            if parsed is not None:
+                return json.dumps(redact(parsed, literals, depth + 1))
+        return _redact_plain_text(value, literals)
     if isinstance(value, list):
-        return [redact(item, literals) for item in value]
+        return [redact(item, literals, depth) for item in value]
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            if redact_text(key, literals) != key:
+            if redact_text(key, literals, depth) != key:
                 raise GuardError("Response contains sensitive object keys")
-            result[key] = "[REDACTED]" if is_secret_key(key) else redact(item, literals)
+            if is_secret_key(key, item, check_value=True):
+                result[key] = "[REDACTED]"
+            else:
+                result[key] = redact(item, literals, depth)
         return result
     return value
 
