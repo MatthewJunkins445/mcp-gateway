@@ -67,7 +67,8 @@ Do not weaken these boundaries:
 | text redaction | Text responses redact secrets, tokens, and emails | `tests/test_security.py`, `tests/test_gateway.py`, `tests/test_stdio.py` | `SecurityTests.test_secret_patterns_and_literals`, `SecurityTests.test_redaction_nested_values_and_preserved_numbers`, `GatewayTests.test_list_and_redacted_call`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
 | structured redaction | Structured JSON is redacted recursively | `tests/test_security.py`, `tests/test_gateway.py` | `SecurityTests.test_redaction_nested_values_and_preserved_numbers`, `GatewayTests.test_metadata_removed_and_structured_secrets_redacted` |
 | definition size limit | Serialized definitions capped at 256 KB | `tests/test_gateway.py` | `GatewayTests.test_oversized_tool_definition_rejected` |
-| payload size limit | Arguments and results capped at 1 MB | `tests/test_gateway.py` | `GatewayTests.test_oversized_arguments_blocked_without_forwarding`, `GatewayTests.test_oversized_upstream_response_blocked` |
+| argument size limit | Arguments capped at 1 MB | `tests/test_gateway.py` | `GatewayTests.test_oversized_arguments_blocked_without_forwarding` |
+| response size limit | Results capped at 1 MB | `tests/test_gateway.py` | `GatewayTests.test_oversized_upstream_response_blocked` |
 | tool count limit | Catalogs capped at 1,000 tools | `tests/test_gateway.py` | `GatewayTests.test_catalog_rejects_too_many_tools` |
 | pagination limit | Catalog pagination capped at 1,000 transitions | `tests/test_gateway.py` | `GatewayTests.test_catalog_rejects_excessive_pagination` |
 | call timeout | Tool execution is bounded by `TIMEOUT` | `tests/test_gateway.py` | `GatewayTests.test_slow_upstream_call_times_out` |
@@ -77,7 +78,7 @@ Do not weaken these boundaries:
 | audit failure latch | Audit write failure stops further successful forwarding | `tests/test_gateway.py`, `tests/test_security.py` | `GatewayTests.test_audit_failure_prevents_upstream_execution`, `StateTests.test_failed_audit_remains_unavailable` |
 | audit hash | Audit verification checks each record hash | `tests/test_security.py` | `StateTests.test_audit_edit_detected` |
 
-None of these 18 currently lack a catching test. Pagination-limit removal is caught because the suite no longer terminates: `catalog()` keeps following unique cursors until the mutation runner times out.
+The original 18 include the four size and count limits; argument and response size are mutated separately so one remaining check cannot hide a missing test. None of these currently lack a catching test. Pagination-limit removal is caught because the suite no longer terminates: `catalog()` keeps following unique cursors until the mutation runner times out.
 
 ### Additional invariants
 
@@ -95,6 +96,8 @@ None of these 18 currently lack a catching test. Pagination-limit removal is cau
 | output schema after redaction | `tests/test_gateway.py` | `GatewayTests.test_redaction_schema_conflict_blocks` |
 | listing hides unapproved tools | `tests/test_gateway.py`, `tests/test_stdio.py` | `GatewayTests.test_mutation_between_list_and_call`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
 | upstream metadata removed | `tests/test_gateway.py` | `GatewayTests.test_metadata_removed_and_structured_secrets_redacted` |
+| external audit checkpoint | `tests/test_security.py`, `tests/test_stdio.py` | `StateTests.test_tail_deletion_needs_external_checkpoint`, `StdioIntegrationTests.test_complete_operator_and_agent_workflow` |
+| single-writer state lock | `tests/test_security.py` | `StateTests.test_exclusive_state` |
 | binary or resource content rejected | `tests/test_gateway.py` | **GAP:** `GatewayTests.test_nontext_content_blocks` asserts only `isError`. Disabling the explicit rejection still fail-closes later, so the mutation is not caught. |
 | server aliases cannot contain `__` | — | **GAP:** no test |
 | diff escapes control and non-ASCII characters | — | **GAP:** no test |
@@ -104,3 +107,7 @@ None of these 18 currently lack a catching test. Pagination-limit removal is cau
 | commands never run through a shell | — | **GAP:** no test |
 | approval is never an MCP tool | — | **GAP:** no test |
 | prompts, resources, sampling, elicitation, and upstream initialization instructions are not proxied | — | **GAP:** no test |
+| `secret_env` values loaded as redaction literals | — | **GAP:** no test; clearing `Gateway.literals` still passes the suite |
+| SDK input validation disabled at the serve boundary | — | **GAP:** no test; `validate_input=True` still passes the suite |
+| approval binds candidate name and server digest | — | **GAP:** no test |
+| lock-file schemas reject external references | — | **GAP:** no test |

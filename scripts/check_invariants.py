@@ -192,8 +192,8 @@ INVARIANTS: tuple[Invariant, ...] = (
         ),
     ),
     Invariant(
-        "payload_size_limit",
-        "Arguments and results are limited to 1 MB",
+        "argument_size_limit",
+        "Arguments are limited to 1 MB",
         (
             Edit(
                 "mcp_gateway/gateway.py",
@@ -202,6 +202,12 @@ INVARIANTS: tuple[Invariant, ...] = (
                 "                if False:\n"
                 '                    raise GuardError("Arguments exceed the size limit")\n',
             ),
+        ),
+    ),
+    Invariant(
+        "response_size_limit",
+        "Results are limited to 1 MB",
+        (
             Edit(
                 "mcp_gateway/gateway.py",
                 "                if len(result.model_dump_json().encode()) > MAX_RESULT_BYTES:\n"
@@ -480,6 +486,37 @@ INVARIANTS: tuple[Invariant, ...] = (
         required=False,
     ),
     Invariant(
+        "audit_expected_head",
+        "Audit verification can require an externally saved checkpoint",
+        (
+            Edit(
+                "mcp_gateway/state.py",
+                "        if expected_head is not None and expected_head != head:\n"
+                '            raise GuardError("Audit head differs from the externally saved checkpoint")\n',
+                "        if False:\n"
+                '            raise GuardError("Audit head differs from the externally saved checkpoint")\n',
+            ),
+        ),
+        required=False,
+    ),
+    Invariant(
+        "exclusive_state_lock",
+        "Only one process may use a state directory at a time",
+        (
+            Edit(
+                "mcp_gateway/state.py",
+                "                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)\n",
+                "                pass\n",
+            ),
+            Edit(
+                "mcp_gateway/state.py",
+                "                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)\n",
+                "                pass\n",
+            ),
+        ),
+        required=False,
+    ),
+    Invariant(
         "listing_hides_unapproved",
         "Listing hides unapproved, denied, or changed tools",
         (
@@ -546,6 +583,22 @@ DOCUMENTED_GAPS: tuple[tuple[str, str], ...] = (
             "initialization instructions are not proxied"
         ),
     ),
+    (
+        "secret_env_literals",
+        "No test asserts that configured secret_env values are loaded as redaction literals",
+    ),
+    (
+        "sdk_validate_input",
+        "No test asserts that serve() disables SDK input validation so secret arguments stay inside the gateway",
+    ),
+    (
+        "approval_server_binding",
+        "No test asserts that approval binds the candidate pin to the current tool name and server digest",
+    ),
+    (
+        "lock_schema_validation",
+        "No test asserts that load_pins rejects pins whose schemas contain external references",
+    ),
 )
 
 
@@ -554,7 +607,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--required-only",
         action="store_true",
-        help="Check only the 18 required invariants",
+        help="Check only the required size, policy, redaction, timeout, and audit invariants",
     )
     parser.add_argument(
         "--invariant",
