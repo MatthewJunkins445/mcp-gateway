@@ -59,16 +59,12 @@ _QUOTED_VALUE = rf"(?:{_DQ_VALUE}|{_SQ_VALUE})"
 PATTERNS = [
     re.compile(
         r"-----BEGIN PGP PRIVATE KEY BLOCK-----.*?"
-        r"-----END PGP PRIVATE KEY BLOCK-----",
+        r"(?:-----END PGP PRIVATE KEY BLOCK-----|\Z)",
         re.DOTALL,
     ),
     re.compile(
         r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?"
-        r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----",
-        re.DOTALL,
-    ),
-    re.compile(
-        r"-----BEGIN (?:PGP PRIVATE KEY BLOCK|(?:[A-Z0-9]+ )*PRIVATE KEY)-----.*",
+        r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)",
         re.DOTALL,
     ),
     re.compile(
@@ -97,12 +93,18 @@ PATTERNS = [
         rf"(?:{_QUOTED_VALUE}|[^\r\n]+)"
     ),
     re.compile(
-        rf"(?i)(?<![A-Za-z0-9])[\"']?{_SECRET_NAME}[\"']?\s*[:=]\s*"
+        rf"(?i)(?<![A-Za-z0-9_-])[_-]*[\"']?{_SECRET_NAME}[\"']?\s*[:=]\s*"
         rf"(?:{_QUOTED_VALUE}|[^\s,;}}]+)"
     ),
-    re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#:@]*:[^\s/?#@]*@[^\s]+"),
+    re.compile(
+        r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://"
+        r"[^\s/?#:@]{0,256}:[^\s/?#@]{0,256}@[^\s]{1,2048}"
+    ),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE),
-    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+    re.compile(
+        r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}"
+        r"@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}(?![A-Za-z0-9-])"
+    ),
 ]
 
 

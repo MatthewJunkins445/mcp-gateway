@@ -2,6 +2,7 @@ import base64
 import copy
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from urllib.parse import quote, quote_plus
@@ -338,6 +339,43 @@ class SecurityTests(unittest.TestCase):
                 "items": [1, 2],
             },
         )
+
+    def test_redact_text_pathological_inputs_are_linear_time(self):
+        cases = [
+            "a_" * 5_000,
+            "a_" * 50_000,
+            "a-" * 50_000,
+            "a." * 25_000,
+            "a." * 50_000,
+            "a." * 25_000 + "@example.com",
+            '"' * 20_000,
+            "'" * 20_000,
+            ":" * 20_000,
+            ";" * 20_000,
+            "=" * 20_000,
+            "A" * 100_000,
+            "abcd." * 20_000,
+            "-----BEGIN RSA PRIVATE KEY-----\n" * 5_000,
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n" * 5_000,
+            "http://" * 20_000,
+            "user.name+" * 10_000 + "example.com",
+            "password" * 10_000,
+            "Authorization: " + ("x" * 100_000),
+            "Cookie: " + ("a=b; " * 20_000),
+            "eyJ" + ("a" * 100_000),
+            ("a_b-c." * 20_000),
+            "x" * 1_000_000,
+        ]
+        for text in cases:
+            with self.subTest(length=len(text), prefix=text[:24]):
+                start = time.perf_counter()
+                redact_text(text)
+                elapsed = time.perf_counter() - start
+                self.assertLess(
+                    elapsed,
+                    0.5,
+                    f"redact_text took {elapsed:.3f}s on {len(text)} bytes",
+                )
 
     def test_external_schema_refs_block(self):
         for ref in ("https://example.com/schema", "file:///etc/passwd"):
