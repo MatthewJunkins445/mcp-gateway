@@ -1,6 +1,7 @@
 import base64
 import copy
 import json
+import signal
 import tempfile
 import time
 import unittest
@@ -376,6 +377,194 @@ class SecurityTests(unittest.TestCase):
                     0.5,
                     f"redact_text took {elapsed:.3f}s on {len(text)} bytes",
                 )
+
+    def _repeat_to_size(self, unit, size=1_000_000):
+        return (unit * ((size // len(unit)) + 1))[:size]
+
+    def assert_redact_text_completes_quickly(self, text, limit=0.5):
+        class Timeout(Exception):
+            pass
+
+        def handler(signum, frame):
+            raise Timeout()
+
+        previous = signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, limit)
+        start = time.perf_counter()
+        try:
+            redact_text(text)
+        except Timeout:
+            self.fail(
+                f"redact_text exceeded {limit:.1f}s on {len(text)} bytes "
+                f"starting {text[:32]!r}"
+            )
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        elapsed = time.perf_counter() - start
+        self.assertLess(
+            elapsed,
+            limit,
+            f"redact_text took {elapsed:.3f}s on {len(text)} bytes",
+        )
+        return elapsed
+
+    def test_secret_word_separator_repeats_are_linear_time(self):
+        cases = [
+            "token_" * 8000,
+            "password-" * 8000,
+            "secret_token-" * 8000,
+        ]
+        secret_words = [
+            "password",
+            "passwd",
+            "pwd",
+            "passphrase",
+            "secret",
+            "token",
+            "api_key",
+            "apikey",
+            "authorization",
+            "private_key",
+            "privatekey",
+            "cookie",
+            "session_id",
+            "credential",
+            "dsn",
+            "jwt",
+        ]
+        for word in secret_words:
+            cases.append(self._repeat_to_size(f"{word}_"))
+            cases.append(self._repeat_to_size(f"{word}-"))
+        for text in cases:
+            with self.subTest(length=len(text), prefix=text[:32]):
+                self.assert_redact_text_completes_quickly(text)
+
+    def test_every_redaction_pattern_is_linear_at_one_megabyte(self):
+        cases = {
+            "pgp_begin": self._repeat_to_size(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+            ),
+            "pem_begin": self._repeat_to_size("-----BEGIN RSA PRIVATE KEY-----\n"),
+            "github_like": self._repeat_to_size("ghp_"),
+            "jwt_like": self._repeat_to_size("eyJ" + ("a" * 20) + "."),
+            "stripe_sk": self._repeat_to_size("sk_live_"),
+            "stripe_whsec": self._repeat_to_size("whsec_"),
+            "slack_xox": self._repeat_to_size("xoxb-"),
+            "slack_xapp": self._repeat_to_size("xapp-"),
+            "slack_xoxe": self._repeat_to_size("xoxe-"),
+            "slack_webhook": self._repeat_to_size("https://hooks.slack.com/services/"),
+            "google_aiza": self._repeat_to_size("AIza"),
+            "gitlab": self._repeat_to_size("glpat-"),
+            "pypi": self._repeat_to_size("pypi-"),
+            "npm": self._repeat_to_size("npm_"),
+            "huggingface": self._repeat_to_size("hf_"),
+            "sendgrid": self._repeat_to_size("SG."),
+            "authorization": self._repeat_to_size("Authorization: Basic "),
+            "cookie": self._repeat_to_size("Cookie: a=b; "),
+            "assignment": self._repeat_to_size("token_"),
+            "url": self._repeat_to_size("https://user:"),
+            "bearer": self._repeat_to_size("Bearer "),
+            "email": self._repeat_to_size("user.name+"),
+            "quoted": self._repeat_to_size('"password": "'),
+            "equals": self._repeat_to_size("password="),
+        }
+        for name, text in cases.items():
+            with self.subTest(pattern=name, length=len(text)):
+                self.assertEqual(len(text), 1_000_000)
+                self.assert_redact_text_completes_quickly(text)
+
+    def test_camelcase_concatenated_and_short_secret_keys_are_redacted(self):
+        fake = "fake-secret-value-123"
+        text_cases = [
+            f"accessToken={fake}",
+            f'{{"accessToken": "{fake}"}}',
+            f"clientSecret={fake}",
+            f'{{"clientSecret": "{fake}"}}',
+            f"authToken={fake}",
+            f'{{"authToken": "{fake}"}}',
+            f"dbPassword={fake}",
+            f'{{"dbPassword": "{fake}"}}',
+            f"PGPASSWORD={fake}",
+            f'{{"PGPASSWORD": "{fake}"}}',
+            f"DB_PWD={fake}",
+            f'{{"DB_PWD": "{fake}"}}',
+            f"pwd={fake}",
+        ]
+        for text in text_cases:
+            with self.subTest(text=text):
+                self.assert_secret_redacted(text, fake)
+
+        slack_cases = [
+            "xapp-1-A1B2C3D4E5-FAKEAPPTOKENVALUE123456",
+            "xoxe-1-FAKEEXPORTTOKENVALUE1234567890",
+        ]
+        for value in slack_cases:
+            with self.subTest(value=value):
+                self.assertEqual(redact_text(value), "[REDACTED]")
+
+        structured = {
+            "accessToken": fake,
+            "clientSecret": fake,
+            "authToken": fake,
+            "dbPassword": fake,
+            "PGPASSWORD": fake,
+            "DB_PWD": fake,
+            "pwd": fake,
+            "ok": True,
+        }
+        clean = redact(structured)
+        self.assertEqual(
+            clean,
+            {
+                "accessToken": "[REDACTED]",
+                "clientSecret": "[REDACTED]",
+                "authToken": "[REDACTED]",
+                "dbPassword": "[REDACTED]",
+                "PGPASSWORD": "[REDACTED]",
+                "DB_PWD": "[REDACTED]",
+                "pwd": "[REDACTED]",
+                "ok": True,
+            },
+        )
+
+    def test_harmless_token_metadata_and_json_shape_are_preserved(self):
+        harmless_json = '{"token_count": 512, "ok": true}'
+        cleaned = redact_text(harmless_json)
+        self.assertEqual(cleaned, harmless_json)
+        self.assertEqual(json.loads(cleaned), {"token_count": 512, "ok": True})
+        self.assertEqual(
+            redact({"token_count": 512, "ok": True}),
+            {"token_count": 512, "ok": True},
+        )
+
+        metadata = {
+            "max_tokens": 16,
+            "prompt_tokens": 10,
+            "completion_tokens": 6,
+            "total_tokens": 16,
+            "input_tokens": 10,
+            "output_tokens": 6,
+            "token_limit": 4096,
+            "token_count": 512,
+        }
+        self.assertEqual(redact(metadata), metadata)
+        for key in metadata:
+            with self.subTest(key=key):
+                self.assertEqual(redact_text(f"{key}=16"), f"{key}=16")
+
+        secret_json = '{"accessToken": "fake-secret", "ok": true}'
+        redacted_json = redact_text(secret_json)
+        parsed = json.loads(redacted_json)
+        self.assertEqual(parsed, {"accessToken": "[REDACTED]", "ok": True})
+        self.assertNotIn("fake-secret", redacted_json)
+
+        nested = '{"password": "abc\\"still_secret_part", "ok": true}'
+        nested_clean = redact_text(nested)
+        self.assertEqual(
+            json.loads(nested_clean),
+            {"password": "[REDACTED]", "ok": True},
+        )
 
     def test_external_schema_refs_block(self):
         for ref in ("https://example.com/schema", "file:///etc/passwd"):
