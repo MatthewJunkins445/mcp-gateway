@@ -709,6 +709,11 @@ INVARIANTS: tuple[Invariant, ...] = (
             ),
             Edit(
                 "mcp_gateway/state.py",
+                "                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)\n",
+                "                pass\n",
+            ),
+            Edit(
+                "mcp_gateway/state.py",
                 "                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)\n",
                 "                pass\n",
             ),
