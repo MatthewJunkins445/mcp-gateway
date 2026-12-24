@@ -8,7 +8,7 @@
 - [Invariant Labs: MCP Security Notification](https://invariantlabs.ai/blog/mcp-security-notification-tool-poisoning-attacks) describes instruction-bearing tool definitions, credential theft, concealment, and cross-tool influence. Fixtures paraphrase those patterns as inert strings.
 - [MCP Tool Poisoning in Agentic AI Frameworks](https://arxiv.org/abs/2611.03555) examines tool descriptions, schema fields, and response data. It motivates schema-field fixtures and the distinction between a metadata check and observed attack execution.
 - [Datadog: N4D Mesh Controller](https://securitylabs.datadoghq.com/articles/n4d-mesh-controller-go-titan-new-infrastructure-hunting/) documents automated enumeration and invocation of dangerous capabilities on exposed MCP servers. That is a distinct exposure/authorization problem, not evidence that pinning detects poisoned prose. No malware or live infrastructure from that article is used here.
-- [Official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) supplies the transport implementation. This project pins SDK version 1.27.0.
+- [Official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) supplies the transport implementation. This project pins SDK version 1.30.0.
 
 ## Method
 

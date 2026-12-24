@@ -106,6 +106,7 @@ uv run --locked ruff format --check .
 uv run --locked pyright
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m evaluation.run
+uv run --locked pip-audit
 ```
 
 `evaluation.run` writes `evaluation/results.json` only when `--output` is passed. The fixtures use fake credentials and reserved example domains. No malware runs and no LLM account is required. See the [evaluation explanation](docs/evaluation.md) before citing any percentages.

@@ -9,7 +9,7 @@ description = "Local MCP gateway with reviewed tool pins and default-deny policy
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["mcp==1.27.0", "jsonschema>=4.23,<5"]
+dependencies = ["mcp==1.30.0", "jsonschema>=4.23,<5"]
 
 [project.scripts]
 mcp-gateway = "mcp_gateway.cli:main"
@@ -19,6 +19,7 @@ include = ["mcp_gateway*"]
 
 [dependency-groups]
 dev = [
+    "pip-audit",
     "pyright>=1.1.414",
     "ruff>=0.17.8",
 ]

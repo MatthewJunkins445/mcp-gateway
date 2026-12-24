@@ -26,6 +26,7 @@ uv run --locked ruff format --check .
 uv run --locked pyright
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m evaluation.run
+uv run --locked pip-audit
 git diff --exit-code
 test -z "$(git status --porcelain)"
 ```
