@@ -25,6 +25,7 @@ jobs:
       - run: uv run --locked python -m evaluation.run
       - run: uv run --locked python scripts/check_invariants.py
       - run: uv run --locked python scripts/verify_gateway.py
+      - run: uv run --locked pip-audit
       - name: Confirm evaluation left a clean tree
         run: |
           git diff --exit-code

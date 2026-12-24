@@ -30,6 +30,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m evaluation.run
 uv run --locked python scripts/check_invariants.py
 uv run --locked python scripts/verify_gateway.py
+uv run --locked pip-audit
 git diff --exit-code
 test -z "$(git status --porcelain)"
 ```

@@ -107,6 +107,7 @@ uv run --locked pyright
 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python -m evaluation.run
 uv run --locked python scripts/verify_gateway.py
+uv run --locked pip-audit
 ```
 
 `scripts/verify_gateway.py` drives the 8-step demo workflow (discover, diff, approve, serve, call, block, revoke, verify-audit) in a temporary directory and prints a Markdown report. See `.cursor/skills/verify-gateway/SKILL.md`.
