@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from mcp_gateway.security import (
     GuardError,
     check_pin,
+    digest,
     redact,
     redact_text,
     validate_schema,
@@ -1114,6 +1115,25 @@ class SecurityTests(unittest.TestCase):
                 validate_schema({"type": "object", "properties": {"x": {"$ref": ref}}})
         validate_schema({"$defs": {"x": {"type": "string"}}, "$ref": "#/$defs/x"})
 
+    def test_external_ref_blocks(self):
+        with self.assertRaises(GuardError):
+            validate_schema({"$ref": "https://example.com/schema"})
+        validate_schema({"$defs": {"x": {"type": "string"}}, "$ref": "#/$defs/x"})
+
+    def test_external_dynamic_ref_blocks(self):
+        with self.assertRaises(GuardError):
+            validate_schema({"$dynamicRef": "https://example.com/schema"})
+        validate_schema(
+            {"$defs": {"x": {"type": "string"}}, "$dynamicRef": "#/$defs/x"}
+        )
+
+    def test_external_recursive_ref_blocks(self):
+        with self.assertRaises(GuardError):
+            validate_schema({"$recursiveRef": "https://example.com/schema"})
+        validate_schema(
+            {"$defs": {"x": {"type": "string"}}, "$recursiveRef": "#/$defs/x"}
+        )
+
 
 class HypothesisDifferentialTests(unittest.TestCase):
     @settings(derandomize=True, max_examples=200, deadline=None, database=None)
@@ -1312,6 +1332,33 @@ class StateTests(unittest.TestCase):
         self.assertEqual(Audit.verify(path, audit.head)[0], 2)
         text = path.read_text().replace('"first"', '"other"')
         path.write_text(text)
+        with self.assertRaises(GuardError):
+            Audit.verify(path)
+
+    def _rewrite_last_audit_record(self, path, **changes):
+        lines = path.read_text().splitlines()
+        record = json.loads(lines[-1])
+        record.pop("hash")
+        record.update(changes)
+        record["hash"] = digest(record)
+        lines[-1] = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        path.write_text("\n".join(lines) + "\n")
+
+    def test_forged_audit_sequence_with_valid_hash_detected(self):
+        path = self.root / "audit.jsonl"
+        audit = Audit(path)
+        audit.append("first")
+        audit.append("second")
+        self._rewrite_last_audit_record(path, sequence=99)
+        with self.assertRaises(GuardError):
+            Audit.verify(path)
+
+    def test_forged_audit_previous_with_valid_hash_detected(self):
+        path = self.root / "audit.jsonl"
+        audit = Audit(path)
+        audit.append("first")
+        audit.append("second")
+        self._rewrite_last_audit_record(path, previous="f" * 64)
         with self.assertRaises(GuardError):
             Audit.verify(path)
 
